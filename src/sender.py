@@ -209,9 +209,10 @@ def send_photo(token, chat_id, photo_path, caption="", session_data=None):
         return None
     cmd = [
         'curl', '-s', '-X', 'POST',
-        f'https://api.telegram.org/bot{token}/sendPhoto',
+        # sendDocument keeps original quality, sendPhoto recompresses
+        f'https://api.telegram.org/bot{token}/sendDocument',
         '-F', f'chat_id={chat_id}',
-        '-F', f'photo=@{photo_path}'
+        '-F', f'document=@{photo_path}'
     ]
     if caption:
         cmd.extend(['-F', f'caption={caption[:1024]}'])
@@ -225,7 +226,7 @@ def send_photo(token, chat_id, photo_path, caption="", session_data=None):
             return msg_id
         return None
     except Exception as e:
-        sys.stderr.write(f"Telegram sendPhoto error: {e}\n")
+        sys.stderr.write(f"Telegram sendDocument error: {e}\n")
         return None
 
 def markdown_to_tg_html(text: str):
@@ -328,7 +329,8 @@ def main():
 
     if args.content:
         first_arg = args.content[0]
-        if os.path.isfile(first_arg) and first_arg.lower().endswith(('.png', '.jpg', '.jpeg', '.webp', '.gif')):
+        # any file goes as document (original quality); images, xlsx, pdf...
+        if os.path.isfile(first_arg):
             caption_text = " ".join(args.content[1:]) if len(args.content) > 1 else ""
             if not args.no_header:
                 prefix = f"[{agent_name} | {conv_title}] "
