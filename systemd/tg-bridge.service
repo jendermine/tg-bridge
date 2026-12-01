@@ -1,5 +1,5 @@
 [Unit]
-Description=Antigravity Telegram Bridge Daemon
+Description=tg-bridge listener (Telegram to coding sessions)
 After=graphical-session.target
 
 [Service]

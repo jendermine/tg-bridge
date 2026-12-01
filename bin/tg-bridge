@@ -1,5 +1,5 @@
 #!/bin/bash
-# tg-bridge: Official CLI controller for the Antigravity Telegram Bridge
+# tg-bridge: command line for the Telegram bridge (service control, send, report, inbox)
 set -e
 
 SERVICE_NAME="tg-bridge"
@@ -57,7 +57,7 @@ case "$1" in
     report)
         shift
         if [ -z "$1" ]; then
-            echo "Usage: tg-bridge report [--card] <title> [Label=value | line]..."
+            echo "Usage: tg-bridge report [--loud] [--card] <title> [Label=value | line]..."
             exit 1
         fi
         # Layout lives in sender.py: icon and bold title, bold label over its value, small footer
@@ -66,14 +66,15 @@ case "$1" in
 
     inbox)
         shift
-        # Exit codes: 0 ok, 2 not in a Claude Code session, 3 --wait timed out
+        # Exit codes: 0 ok, 2 not in a Claude Code session, 3 --wait timed out,
+        # 4 another --wait is already running for this session
         set +e
         python3 "$INBOX" "$@"
         exit $?
         ;;
 
     *)
-        echo "Usage: tg-bridge {start|stop|restart|status|logs|send <message/path>|report [--card] <title> [Label=value]...|inbox [--wait [SECONDS]] [--peek]}"
+        echo "Usage: tg-bridge {start|stop|restart|status|logs|send [--quiet] <message/path>|report [--loud] [--card] <title> [Label=value]...|inbox [--wait [SECONDS]] [--peek]}"
         exit 1
         ;;
 esac

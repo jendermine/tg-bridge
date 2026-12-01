@@ -1,4 +1,4 @@
-# Architecture: Antigravity Telegram Bridge (tg-bridge)
+# Architecture: tg-bridge
 
 tg-bridge is a bidirectional, headless bridge linking an authorized Telegram user directly to their active Google Antigravity (agy) CLI development sessions on Linux (Wayland / GNOME).
 
