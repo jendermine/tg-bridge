@@ -287,7 +287,7 @@ def keep_pinned(token, owner_id, stop):
                 if state.get('beat_text') is not None:
                     head, lines = summary_lines(status)
                     subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.realpath(__file__)), 'sender.py'),
-                                    '--report', '--no-record', '--no-header', f"Progress: {head}"] +
+                                    '--report', '--quiet', '--no-record', '--no-header', f"Progress: {head}"] +
                                    [f"{label}={value}" for label, value in lines], timeout=40)
                 state['beat_text'], state['beat_at'] = text, time.time()
             with open(PIN_PATH, 'w') as f:

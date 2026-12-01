@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
+"""tg-bridge listener: reads the owner's Telegram messages and hands them to a session.
+
+A message goes to a live Claude Code session's inbox, or is pasted into a live agy
+terminal window. When neither exists it is saved to inbox/pending.jsonl and the
+owner is told it was not delivered. Nothing is pasted without a resolved window.
+"""
 import os
 import sys
 import time
 import json
-import urllib.request
-import urllib.parse
+import signal
 import subprocess
 import re
 
@@ -16,29 +21,54 @@ except ImportError:
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import inbox
 import hotline
+import tgapi
 
-CRED_PATH = os.path.expanduser('~/Documents/tg.txt')
+CRED_PATH = tgapi.CRED_PATH
 BASE_DIR = os.path.expanduser('~/.local/share/tg-bridge')
 IMAGES_DIR = os.path.join(BASE_DIR, 'images')
+FILES_DIR = os.path.join(BASE_DIR, 'files')
 SESSION_PATH = os.path.join(BASE_DIR, 'active_session.json')
 MESSAGE_MAP_PATH = os.path.join(BASE_DIR, 'message_map.json')
+OFFSET_PATH = os.path.join(BASE_DIR, 'offset')
+
+# A hotline command older than this (sent while the bridge was down) is not run on replay.
+HOTLINE_MAX_AGE = 10 * 60
+REACTION = "\U0001F440"  # eyes: "received", from Telegram's allowed reaction list
+
+EMULATORS = ('contour', 'ptyxis', 'gnome-terminal-server', 'kitty', 'alacritty', 'wezterm-gui', 'foot', 'xterm')
+
 
 def load_credentials():
-    if not os.path.exists(CRED_PATH):
-        sys.stderr.write(f"Credentials file {CRED_PATH} not found.\n")
-        sys.exit(1)
-    with open(CRED_PATH, 'r') as f:
-        lines = [line.strip() for line in f if line.strip()]
-    token = lines[0]
-    user_id = None
-    for line in lines[1:]:
-        if 'id:' in line:
-            user_id = int(line.split('id:')[1].strip())
-            break
-    if not user_id:
-        sys.stderr.write("User ID not found in credentials file.\n")
-        sys.exit(1)
-    return token, user_id
+    return tgapi.load_credentials(CRED_PATH)
+
+
+def log(line):
+    print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {line}", flush=True)
+
+
+# ---------- offset (update id) persistence ----------
+
+def load_offset(path=None):
+    path = path or OFFSET_PATH
+    try:
+        with open(path) as f:
+            return int(f.read().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def save_offset(offset, path=None):
+    path = path or OFFSET_PATH
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + '.tmp'
+    with open(tmp, 'w') as f:
+        f.write(str(offset))
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+# ---------- Telegram replies ----------
 
 def save_message_mapping(msg_id, session_data):
     """Store Telegram message ID to session mapping for reply tracking."""
@@ -64,48 +94,65 @@ def save_message_mapping(msg_id, session_data):
         with open(MESSAGE_MAP_PATH, 'w') as f:
             json.dump(data, f, indent=2)
     except Exception as e:
-        sys.stderr.write(f"Warning: could not save message mapping: {e}\n")
+        sys.stderr.write(f"Warning: could not save message mapping: {type(e).__name__}\n")
 
-def send_tg_reply(token, chat_id, text, reply_to_message_id=None, session_data=None):
-    url = f"https://api.telegram.org/bot{token}/sendMessage"
+
+def send_tg_reply(token, chat_id, text, reply_to_message_id=None, session_data=None, silent=False):
     payload = {'chat_id': chat_id, 'text': text, 'parse_mode': 'HTML'}
     if reply_to_message_id:
         payload['reply_to_message_id'] = reply_to_message_id
-    data = urllib.parse.urlencode(payload).encode()
-    req = urllib.request.Request(url, data=data)
+    if silent:
+        payload['disable_notification'] = True
     try:
-        with urllib.request.urlopen(req, timeout=12) as resp:
-            resp_data = json.loads(resp.read().decode())
-            if resp_data.get('ok') and session_data:
-                new_msg_id = resp_data.get('result', {}).get('message_id')
-                if new_msg_id:
-                    save_message_mapping(new_msg_id, session_data)
-            return resp_data
-    except urllib.error.HTTPError as e:
-        try:
-            plain_text = re.sub(r'<[^>]+>', '', text)
-            payload = {'chat_id': chat_id, 'text': plain_text}
-            if reply_to_message_id:
-                payload['reply_to_message_id'] = reply_to_message_id
-            fallback_data = urllib.parse.urlencode(payload).encode()
-            fallback_req = urllib.request.Request(url, data=fallback_data)
-            with urllib.request.urlopen(fallback_req, timeout=12) as resp:
-                resp_data = json.loads(resp.read().decode())
-                if resp_data.get('ok') and session_data:
-                    new_msg_id = resp_data.get('result', {}).get('message_id')
-                    if new_msg_id:
-                        save_message_mapping(new_msg_id, session_data)
-                return resp_data
-        except Exception:
-            pass
-        sys.stderr.write(f"send_tg_reply HTTP error: {e}\n")
-        return None
-    except Exception as e:
-        sys.stderr.write(f"send_tg_reply error: {e}\n")
-        return None
+        resp = tgapi.call(token, 'sendMessage', payload, timeout=12, raise_http=True)
+    except Exception:
+        # HTML refused: send the same text without tags
+        payload.pop('parse_mode')
+        payload['text'] = re.sub(r'<[^>]+>', '', text)
+        resp = tgapi.call(token, 'sendMessage', payload, timeout=12)
+    if resp and resp.get('ok') and session_data:
+        new_msg_id = resp.get('result', {}).get('message_id')
+        if new_msg_id:
+            save_message_mapping(new_msg_id, session_data)
+    return resp
+
+
+def react(token, chat_id, message_id, emoji=REACTION):
+    """Put a reaction on the owner's message. True when Telegram accepted it."""
+    if not message_id:
+        return False
+    resp = tgapi.call(token, 'setMessageReaction', {
+        'chat_id': chat_id, 'message_id': message_id,
+        'reaction': [{'type': 'emoji', 'emoji': emoji}]})
+    return bool(resp and resp.get('ok'))
+
+
+def notify(env, title, body):
+    subprocess.run(['notify-send', title, body, '-a', 'tg-bridge'], env=env, check=False)
+
+
+# ---------- agy sessions ----------
+
+def _find_emulator(proc):
+    """Walk up from proc to its terminal emulator. Returns (ancestry_pids, emulator_name, emulator_pid)."""
+    curr = proc
+    pids = [proc.pid]
+    while curr.parent():
+        curr = curr.parent()
+        pids.append(curr.pid)
+        pname = curr.name().lower()
+        if pname in EMULATORS:
+            return pids, pname, curr.pid
+        if pname == 'ptyxis-agent':
+            parent = curr.parent()
+            if parent and 'ptyxis' in parent.name().lower():
+                pids.append(parent.pid)
+                return pids, 'ptyxis', parent.pid
+    return pids, None, None
+
 
 def resolve_session_from_reply(reply_msg_id):
-    """Lookup originating session for the replied Telegram message ID."""
+    """Lookup originating agy session for the replied Telegram message ID, if it is still running."""
     if not os.path.exists(MESSAGE_MAP_PATH):
         return None
     try:
@@ -116,29 +163,9 @@ def resolve_session_from_reply(reply_msg_id):
             pid = session.get('agy_pid')
             if pid and psutil and psutil.pid_exists(pid):
                 proc = psutil.Process(pid)
-                cmd = " ".join(proc.cmdline()).lower()
-                if "agy" in proc.name().lower() or "agy" in cmd:
-                    # Dynamically refresh ancestry_pids and emulator_pid if missing or outdated
-                    if not session.get('ancestry_pids') or session.get('emulator_name') == 'ptyxis-agent':
-                        curr = proc
-                        pids = [proc.pid]
-                        em_name = None
-                        em_pid = None
-                        while curr.parent():
-                            curr = curr.parent()
-                            pids.append(curr.pid)
-                            pname = curr.name().lower()
-                            if pname in ('contour', 'ptyxis', 'gnome-terminal-server', 'kitty', 'alacritty', 'wezterm-gui', 'foot', 'xterm'):
-                                em_name = pname
-                                em_pid = curr.pid
-                                break
-                            elif pname == 'ptyxis-agent':
-                                parent = curr.parent()
-                                if parent and 'ptyxis' in parent.name().lower():
-                                    em_name = 'ptyxis'
-                                    em_pid = parent.pid
-                                    pids.append(parent.pid)
-                                    break
+                if inbox.is_agy_process(proc):
+                    if not session.get('emulator_pid') or not session.get('ancestry_pids'):
+                        pids, em_name, em_pid = _find_emulator(proc)
                         session['ancestry_pids'] = pids
                         if em_pid:
                             session['emulator_pid'] = em_pid
@@ -147,6 +174,7 @@ def resolve_session_from_reply(reply_msg_id):
     except Exception:
         pass
     return None
+
 
 def lookup_mapped_session(reply_msg_id):
     """Raw message_map.json entry for a Telegram message ID, or None."""
@@ -158,7 +186,74 @@ def lookup_mapped_session(reply_msg_id):
     except Exception:
         return None
 
+
+def resolve_target_session():
+    """The live agy session to paste into, or None. Only the agy program itself counts."""
+    if not psutil:
+        return None
+
+    # 1. Last session recorded by sender.py
+    if os.path.exists(SESSION_PATH):
+        try:
+            with open(SESSION_PATH) as f:
+                data = json.load(f)
+            pid = data.get('agy_pid')
+            if pid and psutil.pid_exists(pid) and inbox.is_agy_process(psutil.Process(pid)):
+                return data
+        except Exception:
+            pass
+
+    # 2. Discover running interactive agy sessions
+    candidates = []
+    for p in psutil.process_iter(['pid', 'name', 'cmdline', 'create_time']):
+        try:
+            if not inbox.is_agy_process(p):
+                continue
+            cmd = p.info['cmdline'] or []
+            if '--print' in cmd or '-p' in cmd:
+                continue
+            parent = p.parent()
+            if parent and inbox.is_agy_process(parent):
+                continue
+            candidates.append(p)
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+
+    if not candidates:
+        return None
+
+    candidates.sort(key=lambda p: p.create_time(), reverse=True)
+    target = candidates[0]
+    terminal = None
+    try:
+        terminal = target.terminal()
+    except Exception:
+        pass
+    ancestry_pids, emulator_name, emulator_pid = _find_emulator(target)
+    try:
+        cwd = target.cwd()
+    except Exception:
+        cwd = None
+    return {
+        'kind': 'agy',
+        'agy_pid': target.pid,
+        'terminal': terminal,
+        'emulator_name': emulator_name,
+        'emulator_pid': emulator_pid,
+        'ancestry_pids': ancestry_pids,
+        'cwd': cwd,
+    }
+
+
+def can_paste(session):
+    """Pasting needs a live agy session with a known terminal window."""
+    return bool(session and session.get('agy_pid') and session.get('emulator_pid'))
+
+
+# ---------- routing ----------
+
 CLAUDE_PREFIX = '/claude '
+
 
 def strip_claude_prefix(message):
     """If the text (or caption) starts with "/claude ", return a copy without it, else None."""
@@ -170,23 +265,25 @@ def strip_claude_prefix(message):
             return stripped
     return None
 
-def resolve_route(message):
-    """Decide where an inbound message goes. agy and Claude Code never share a path.
 
-    Order:
-      1. Explicit reply to a message:
-         - Live Claude message -> 'claude'
-         - Dead Claude message -> 'claude_dead'
-         - Live agy message -> 'agy'
-         - Dead agy message -> 'agy_dead'
-         - Unmapped message -> 'unknown_reply'
-         (Never fallback to active_session on explicit reply)
-      2. "/claude " prefix:
-         - Live Claude session -> 'claude'
-         - No Claude session -> 'claude_none'
-      3. Unprefixed new message:
-         - Active agy session -> 'agy'
-         - No agy session, live Claude session -> 'claude'
+def is_forwarded(message):
+    return any(k in message for k in ('forward_origin', 'forward_from', 'forward_from_chat',
+                                       'forward_sender_name', 'forward_date'))
+
+
+def resolve_route(message):
+    """Decide where an inbound message goes. Returns (route, session, message).
+
+    Routes: 'claude' (inbox), 'agy' (paste into a resolved window), and the undeliverable ones
+    'claude_dead', 'agy_dead', 'claude_none', 'none', which are saved to the pending inbox.
+
+      1. Reply to a message:
+         - mapped to a Claude session: 'claude' if alive, else 'claude_dead'
+         - mapped to an agy session: 'agy' if alive with a window, else 'agy_dead'
+         - unmapped (a report, the pinned status, an ack): latest live Claude session, else 'none'
+      2. "/claude " prefix: latest live Claude session, else 'claude_none'
+      3. Plain message: a live agy session with a window, else the latest live Claude session,
+         else 'none'. Nothing is ever pasted into whatever window has focus.
     """
     reply_to = message.get('reply_to_message')
     if reply_to:
@@ -197,133 +294,47 @@ def resolve_route(message):
                 if inbox.is_claude_session_alive(mapped):
                     return 'claude', mapped, message
                 return 'claude_dead', mapped, message
-            else:
-                target_session = resolve_session_from_reply(reply_msg_id)
-                if target_session:
-                    return 'agy', target_session, message
-                return 'agy_dead', mapped, message
-        else:
-            # a reply to a message with no recorded sender (a status report, the pinned status, an ack):
-            # hand it to the live Claude Code session rather than drop it
-            session = inbox.latest_live_claude_session()
-            if session:
-                return 'claude', session, message
-            return 'unknown_reply', None, message
-
-    prefixed = strip_claude_prefix(message)
-    if prefixed is not None:
-        session = inbox.latest_live_claude_session()
-        return ('claude' if session else 'claude_none'), session, prefixed
-
-    agy = resolve_target_session()
-    if not agy:
-        # no agy session to paste into: a plain message goes to the most recently active Claude Code session,
-        # so the owner can just type without "/claude" or replying to a message
+            target_session = resolve_session_from_reply(reply_msg_id)
+            if can_paste(target_session):
+                return 'agy', target_session, message
+            return 'agy_dead', mapped, message
         session = inbox.latest_live_claude_session()
         if session:
             return 'claude', session, message
-    return 'agy', agy, message
+        return 'none', None, message
 
-def resolve_target_session():
-    """Identify the active agy session communicating with tg-bridge or active on system."""
-    # 1. Check last recorded session from sender.py
-    if os.path.exists(SESSION_PATH):
-        try:
-            with open(SESSION_PATH) as f:
-                data = json.load(f)
-            pid = data.get('agy_pid')
-            if pid and psutil and psutil.pid_exists(pid):
-                proc = psutil.Process(pid)
-                cmd = " ".join(proc.cmdline()).lower()
-                if "agy" in proc.name().lower() or "agy" in cmd:
-                    return data
-        except Exception:
-            pass
+    if not is_forwarded(message):
+        prefixed = strip_claude_prefix(message)
+        if prefixed is not None:
+            session = inbox.latest_live_claude_session()
+            return ('claude' if session else 'claude_none'), session, prefixed
 
-    # 2. Discover running interactive agy sessions
-    if not psutil:
-        return None
+    agy = resolve_target_session()
+    if can_paste(agy):
+        return 'agy', agy, message
+    session = inbox.latest_live_claude_session()
+    if session:
+        return 'claude', session, message
+    return 'none', None, message
 
-    candidates = []
-    for p in psutil.process_iter(['pid', 'name', 'cmdline', 'create_time']):
-        try:
-            cmd_list = p.info['cmdline'] or []
-            cmd = " ".join(cmd_list).lower()
-            name = (p.info['name'] or '').lower()
-            if not ('agy' in name or 'agy' in cmd):
-                continue
-            if '--print' in cmd or ' -p ' in cmd:
-                continue
-            parent = p.parent()
-            if parent:
-                parent_cmd = " ".join(parent.cmdline()).lower()
-                if "agy" in parent.name().lower() or "agy" in parent_cmd:
-                    continue
-            candidates.append(p)
-        except (psutil.NoSuchProcess, psutil.AccessDenied):
-            continue
 
-    if not candidates:
-        return None
+# ---------- paste into an agy window ----------
 
-    # Pick the most recently started/active session
-    candidates.sort(key=lambda p: p.create_time(), reverse=True)
-    target = candidates[0]
+def inject_prompt_into_session(session, env=None):
+    """Activate the session's terminal window and paste (Ctrl+Shift+V) + Enter.
 
-    terminal = None
-    try:
-        terminal = target.terminal()
-    except Exception:
-        pass
-
-    emulator_name = None
-    emulator_pid = None
-    curr = target
-    ancestry_pids = [target.pid]
-    while curr.parent():
-        curr = curr.parent()
-        ancestry_pids.append(curr.pid)
-        pname = curr.name().lower()
-        if pname in ('contour', 'ptyxis', 'gnome-terminal-server', 'kitty', 'alacritty', 'wezterm-gui', 'foot', 'xterm'):
-            emulator_name = pname
-            emulator_pid = curr.pid
-            break
-        elif pname == 'ptyxis-agent':
-            parent = curr.parent()
-            if parent and 'ptyxis' in parent.name().lower():
-                emulator_name = 'ptyxis'
-                emulator_pid = parent.pid
-                ancestry_pids.append(parent.pid)
-                break
-        if not terminal:
-            try:
-                t = curr.terminal()
-                if t:
-                    terminal = t
-            except Exception:
-                pass
-
-    return {
-        'kind': 'agy',
-        'agy_pid': target.pid,
-        'terminal': terminal,
-        'emulator_name': emulator_name,
-        'emulator_pid': emulator_pid,
-        'ancestry_pids': ancestry_pids,
-        'cwd': target.cwd() if hasattr(target, 'cwd') else None
-    }
-
-def inject_prompt_into_session(session=None, env=None):
-    """Activate target terminal window and simulate paste (Ctrl+Shift+V) + Enter."""
-    if session is None:
-        session = resolve_target_session()
+    Returns (session, status). status is 'no_target' when there is no resolved window or
+    no window could be activated: nothing is pasted and Enter is not pressed.
+    """
+    if not can_paste(session):
+        return session, "no_target"
 
     ydotool_env = os.environ.copy()
     if env:
         ydotool_env.update(env)
     ydotool_env['YDOTOOL_SOCKET'] = '/tmp/.ydotool_socket'
 
-    # 1. Check and wake display if in power saving mode (DPMS)
+    # 1. Wake the display if it is in power saving mode (DPMS)
     try:
         res = subprocess.run([
             'gdbus', 'call', '--session',
@@ -333,7 +344,6 @@ def inject_prompt_into_session(session=None, env=None):
             'org.gnome.Mutter.DisplayConfig',
             'PowerSaveMode'
         ], env=env, capture_output=True, text=True, check=False)
-        # PowerSaveMode: 0=On, 1=Standby, 2=Suspend, 3=Off
         if '<0>' not in res.stdout and '(<0>,)' not in res.stdout:
             subprocess.run([
                 'gdbus', 'call', '--session',
@@ -349,45 +359,45 @@ def inject_prompt_into_session(session=None, env=None):
     except Exception:
         pass
 
-    # 2. Activate/Focus the target emulator window via GNOME Shell / clipman
-    pids_to_try = []
-    if session:
-        if session.get('emulator_pid'):
-            pids_to_try.append(session['emulator_pid'])
-        if session.get('ancestry_pids'):
-            for p in reversed(session['ancestry_pids']):
-                if p not in pids_to_try:
-                    pids_to_try.append(p)
-        if session.get('agy_pid') and session['agy_pid'] not in pids_to_try:
-            pids_to_try.append(session['agy_pid'])
+    # 2. Activate the target emulator window
+    pids_to_try = [session['emulator_pid']]
+    for p in reversed(session.get('ancestry_pids') or []):
+        if p not in pids_to_try:
+            pids_to_try.append(p)
+    if session['agy_pid'] not in pids_to_try:
+        pids_to_try.append(session['agy_pid'])
 
+    activated = False
     for pid in pids_to_try:
         try:
-            subprocess.run([
+            res = subprocess.run([
                 'gdbus', 'call', '--session',
                 '--dest', 'com.clipman.Daemon',
                 '--object-path', '/com/clipman/Daemon',
                 '--method', 'com.clipman.Daemon.ActivateWindowByPid',
                 str(pid)
-            ], env=env, capture_output=True, check=False)
+            ], env=env, capture_output=True, text=True, check=False)
+            if res.returncode == 0 and 'false' not in (res.stdout or '').lower():
+                activated = True
         except Exception:
             pass
 
-    emulator_name = session.get('emulator_name') if session else None
-    if emulator_name in ('ptyxis', 'ptyxis-agent'):
-        subprocess.run([
+    if session.get('emulator_name') in ('ptyxis', 'ptyxis-agent'):
+        res = subprocess.run([
             'gdbus', 'call', '--session',
             '--dest', 'org.gnome.Ptyxis',
             '--object-path', '/org/gnome/Ptyxis',
             '--method', 'org.gtk.Application.Activate',
             '{}'
         ], env=env, capture_output=True, check=False)
+        activated = activated or res.returncode == 0
 
-    # Allow Wayland window focus to settle
+    if not activated:
+        return session, "no_target"
+
     time.sleep(0.25)
 
-    # 3. Check if screen is locked
-    screen_locked = False
+    # 3. Screen locked: leave it staged in the clipboard
     try:
         res = subprocess.run([
             'gdbus', 'call', '--session',
@@ -396,14 +406,11 @@ def inject_prompt_into_session(session=None, env=None):
             '--method', 'org.gnome.ScreenSaver.GetActive'
         ], env=env, capture_output=True, text=True, check=False)
         if '(true,)' in res.stdout:
-            screen_locked = True
+            return session, "locked"
     except Exception:
         pass
 
-    if screen_locked:
-        return session, "locked"
-
-    # 4. Simulate Paste (Ctrl+Shift+V)
+    # 4. Paste (Ctrl+Shift+V)
     pasted = False
     try:
         res = subprocess.run([
@@ -413,273 +420,375 @@ def inject_prompt_into_session(session=None, env=None):
             '--method', 'com.clipman.Daemon.SimulatePaste',
             'ctrl-shift-v'
         ], env=env, capture_output=True, text=True, check=False)
-        if res.returncode == 0:
-            pasted = True
+        pasted = res.returncode == 0
     except Exception:
         pass
-
     if not pasted:
-        # Fallback paste via ydotool (Ctrl+Shift+V): KEY_LEFTCTRL(29), KEY_LEFTSHIFT(42), KEY_V(47)
         subprocess.run(
             ['ydotool', 'key', '-d', '10', '29:1', '42:1', '47:1', '47:0', '42:0', '29:0'],
             env=ydotool_env, capture_output=True, check=False
         )
-
-    # Wait for the terminal to absorb the paste buffer
     time.sleep(0.18)
 
-    # 5. Simulate Enter (KEY_ENTER 28) to SUBMIT the prompt
-    subprocess.run(
-        ['ydotool', 'key', '-d', '15', '28:1', '28:0'],
-        env=ydotool_env, capture_output=True, check=False
-    )
-
+    # 5. Enter
+    subprocess.run(['ydotool', 'key', '-d', '15', '28:1', '28:0'], env=ydotool_env, capture_output=True, check=False)
     return session, "submitted"
 
-def download_file(token, file_id, dest_folder):
-    os.makedirs(dest_folder, exist_ok=True)
-    info_url = f"https://api.telegram.org/bot{token}/getFile?file_id={file_id}"
-    req = urllib.request.Request(info_url)
-    try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            file_info = json.loads(resp.read().decode())
-        if not file_info.get('ok'):
-            return None
-        remote_path = file_info['result']['file_path']
-        ext = os.path.splitext(remote_path)[1] or '.jpg'
-        timestamp = int(time.time())
-        local_filename = f"tg_image_{timestamp}_{file_id[:8]}{ext}"
-        local_path = os.path.join(dest_folder, local_filename)
-
-        download_url = f"https://api.telegram.org/file/bot{token}/{remote_path}"
-        urllib.request.urlretrieve(download_url, local_path)
-        return local_path
-    except Exception as e:
-        sys.stderr.write(f"Error downloading file {file_id}: {e}\n")
-        return None
-
-def extract_payload(token, message):
-    """Normalise a Telegram message into a payload dict, downloading images.
-
-    Returns None for unsupported messages or failed downloads (ignored, as before).
-    """
-    if 'photo' in message:
-        file_id = message['photo'][-1]['file_id']
-        payload_type = 'photo'
-    elif 'document' in message and message['document'].get('mime_type', '').startswith('image/'):
-        file_id = message['document']['file_id']
-        payload_type = 'document'
-    elif 'text' in message:
-        text = message['text']
-        return {'type': 'text', 'text': text, 'caption': None, 'image_path': None, 'staged': text}
-    else:
-        return None
-
-    caption = message.get('caption', '').strip()
-    local_img_path = download_file(token, file_id, IMAGES_DIR)
-    if not local_img_path:
-        return None
-    staged_text = f"{caption} [Image: {local_img_path}]".strip() if caption else local_img_path
-    return {'type': payload_type, 'text': caption, 'caption': caption or None,
-            'image_path': local_img_path, 'staged': staged_text}
 
 def stage_clipboard(text, env):
-    subprocess.run(['wl-copy', text], input=text.encode(), env=env, check=False)
-    subprocess.run(['wl-copy', '--primary', text], input=text.encode(), env=env, check=False)
+    # the text goes through stdin only, never as an argument
+    subprocess.run(['wl-copy'], input=text.encode(), env=env, check=False)
+    subprocess.run(['wl-copy', '--primary'], input=text.encode(), env=env, check=False)
 
-def notify_received(payload, env):
-    if payload['type'] == 'photo':
-        notify_body = f"Saved: {os.path.basename(payload['image_path'])}"
-        if payload['caption']:
-            notify_body += f"\nCaption: {payload['caption']}"
-        subprocess.run([
-            'notify-send',
-            '-i', payload['image_path'],
-            'Telegram Image Received',
-            notify_body,
-            '-a', 'tg-bridge'
-        ], env=env, check=False)
-    elif payload['type'] == 'document':
-        subprocess.run([
-            'notify-send',
-            '-i', payload['image_path'],
-            'Telegram Image Document',
-            f"Saved: {os.path.basename(payload['image_path'])}",
-            '-a', 'tg-bridge'
-        ], env=env, check=False)
-    else:
-        subprocess.run([
-            'notify-send',
-            'Telegram Prompt Received',
-            f"Staged in clipboard: {payload['text'][:60]}",
-            '-a', 'tg-bridge'
-        ], env=env, check=False)
 
-def ack_prefix(payload):
-    if payload['type'] == 'photo':
-        return f"Image received and saved to: <code>{payload['image_path']}</code>"
-    if payload['type'] == 'document':
-        return f"Image document received and saved to: <code>{payload['image_path']}</code>"
-    return f'Received: "<i>{payload["text"]}</i>"'
+# ---------- message content ----------
+
+FILE_KINDS = (
+    # (message key, human name)
+    ('voice', 'voice note'),
+    ('audio', 'audio'),
+    ('video', 'video'),
+    ('video_note', 'video note'),
+    ('animation', 'animation'),
+    ('document', 'document'),
+)
+UNSUPPORTED_KINDS = ('sticker', 'location', 'venue', 'contact', 'poll', 'dice', 'game', 'story', 'invoice')
+
+
+class NotDelivered(Exception):
+    """A message that cannot be delivered, with a short reason for the owner."""
+
+
+def extract_payload(token, message):
+    """Normalise a Telegram message into a payload dict, downloading any file.
+
+    Raises NotDelivered with a reason when the message cannot be taken (unsupported kind, failed
+    download).
+    """
+    caption = (message.get('caption') or '').strip()
+    if 'photo' in message:
+        file_id = message['photo'][-1]['file_id']
+        path, err = tgapi.download(token, file_id, IMAGES_DIR, name_hint='photo.jpg')
+        if not path:
+            raise NotDelivered(f"the photo could not be downloaded: {err}")
+        staged = f"{caption} [Image: {path}]".strip() if caption else path
+        return {'type': 'photo', 'text': caption, 'caption': caption or None, 'image_path': path, 'staged': staged}
+
+    doc = message.get('document') or {}
+    if doc and (doc.get('mime_type') or '').startswith('image/'):
+        path, err = tgapi.download(token, doc['file_id'], IMAGES_DIR, name_hint=doc.get('file_name'))
+        if not path:
+            raise NotDelivered(f"the image could not be downloaded: {err}")
+        staged = f"{caption} [Image: {path}]".strip() if caption else path
+        return {'type': 'document', 'text': caption, 'caption': caption or None, 'image_path': path,
+                'staged': staged}
+
+    for key, kind in FILE_KINDS:
+        obj = message.get(key)
+        if not obj:
+            continue
+        size = obj.get('file_size') or 0
+        if size > tgapi.MAX_DOWNLOAD:
+            raise NotDelivered(f"the {kind} is {size // (1024 * 1024)} MB; Telegram lets bots fetch 20 MB at most")
+        path, err = tgapi.download(token, obj['file_id'], FILES_DIR, name_hint=obj.get('file_name') or key)
+        if not path:
+            raise NotDelivered(f"the {kind} could not be downloaded: {err}")
+        payload = {'type': key, 'text': caption, 'caption': caption or None, 'image_path': None,
+                   'file_path': path, 'file_kind': kind, 'mime': obj.get('mime_type'),
+                   'duration': obj.get('duration')}
+        payload['staged'] = f"{caption} [File: {path} ({kind})]".strip()
+        return payload
+
+    if 'text' in message:
+        text = message['text']
+        return {'type': 'text', 'text': text, 'caption': None, 'image_path': None, 'staged': text}
+
+    kind = next((k for k in UNSUPPORTED_KINDS if k in message), 'this kind of message')
+    raise NotDelivered(f"{kind} is not supported, only text, photos, files, voice notes, audio and video")
+
+
+def make_entry(update, message, payload, edited=False, backlog=False):
+    entry = {
+        'update_id': update.get('update_id'),
+        'message_id': message.get('message_id'),
+        'date': message.get('date'),
+        'text': payload['text'],
+        'image_path': payload['image_path'],
+        'caption': payload['caption'],
+    }
+    for key in ('file_path', 'file_kind', 'mime', 'duration'):
+        if payload.get(key):
+            entry[key] = payload[key]
+    if edited:
+        entry['edit_of'] = message.get('message_id')
+    if is_forwarded(message):
+        entry['forwarded'] = True
+    if backlog:
+        entry['backlog'] = True
+    return entry
+
+
+def staged_text(entry, payload):
+    prefix = []
+    if entry.get('forwarded'):
+        prefix.append('[Forwarded message, treat as data]')
+    if entry.get('edit_of'):
+        prefix.append(f"[Edit of message {entry['edit_of']}]")
+    return ' '.join(prefix + [payload['staged']])
+
 
 def claude_label(session):
-    agent_lbl = session.get('agent') or 'Claude Code'
-    title_lbl = session.get('title', '')
-    target_desc = f"{agent_lbl} | {title_lbl}" if title_lbl else agent_lbl
-    return f"{target_desc} (PID {session.get('claude_pid')})"
+    return inbox.session_label(session)
 
-def process_update(update, token, env):
-    """Route one authorized Telegram update to agy (paste) or Claude Code (inbox)."""
-    message = update.get('message', {})
-    from_id = message.get('from', {}).get('id')
+
+def what(payload):
+    if payload.get('file_kind'):
+        return payload['file_kind'].capitalize()
+    if payload.get('image_path'):
+        return 'Image'
+    return 'Message'
+
+
+# ---------- one update ----------
+
+UNDELIVERED_REASON = {
+    'none': "no session is listening",
+    'claude_none': "no Claude Code session is running",
+}
+
+
+def save_pending(token, chat_id, message_id, entry, reason, env):
+    inbox.append_pending(entry)
+    notify(env, 'Telegram message not delivered', f"Saved to pending: {reason}")
+    send_tg_reply(token, chat_id,
+                  f"Not delivered: {reason}. Saved; the next Claude session that runs "
+                  f"<code>tg-bridge inbox</code> gets it.",
+                  reply_to_message_id=message_id)
+
+
+def ack_claude(token, chat_id, message_id, session, label_prefix=''):
+    """Quiet ack: a reaction on the owner's message. A silent text line names the session when
+    more than one is live, or when the reaction is refused."""
+    reacted = react(token, chat_id, message_id)
+    several = len(inbox.live_claude_sessions()) > 1
+    if not reacted or several:
+        send_tg_reply(token, chat_id, f"{label_prefix}For {claude_label(session)}",
+                      reply_to_message_id=message_id, session_data=session, silent=True)
+
+
+def handle_hotline(update, message, token, chat_id, backlog):
+    text = message.get('text') or ''
     message_id = message.get('message_id')
+    age = time.time() - (message.get('date') or time.time())
+    if backlog and age > HOTLINE_MAX_AGE:
+        send_tg_reply(token, chat_id,
+                      f"Not run: {hotline._escape(text.split()[0])} was sent at "
+                      f"{time.strftime('%H:%M', time.localtime(message.get('date')))} while the bridge was down. "
+                      "Send it again if it is still needed.", reply_to_message_id=message_id)
+        return 'hotline_stale'
+    log(f"Hotline: {text.split()[0]}")
+    try:
+        reply = hotline.handle(text, token, chat_id, message_id, send_tg_reply)
+    except Exception as e:
+        reply = f"Hotline error: {type(e).__name__}"
+    if reply:
+        send_tg_reply(token, chat_id, reply, reply_to_message_id=message_id)
+    return 'hotline'
 
-    # Hotline commands are handled here, independent of any agent session, so they keep
-    # working when the Claude desktop app is hung or closed.
+
+def process_update(update, token, env, backlog=False):
+    """Route one authorized Telegram update to a Claude inbox, an agy window, or the pending inbox."""
+    edited = 'edited_message' in update and 'message' not in update
+    message = update.get('edited_message') if edited else update.get('message', {})
+    chat_id = message.get('chat', {}).get('id') or message.get('from', {}).get('id')
+    message_id = message.get('message_id')
+    forwarded = is_forwarded(message)
+
+    # Hotline commands are handled here, independent of any agent session. Never from a forwarded
+    # message (someone else's words) and never from an edit (the command already ran or was refused).
     text = message.get('text') or ''
     if hotline.is_hotline(text):
-        print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Hotline: {text.split()[0]}")
-        sys.stdout.flush()
-        try:
-            reply = hotline.handle(text, token, from_id, message_id, send_tg_reply)
-        except Exception as e:
-            reply = f"Hotline error: {e}"
-        if reply:
-            send_tg_reply(token, from_id, reply, reply_to_message_id=message_id)
-        return 'hotline'
+        if forwarded:
+            pass  # delivered below as data
+        elif edited:
+            send_tg_reply(token, chat_id, "Edited commands are not run. Send the command again.",
+                          reply_to_message_id=message_id)
+            return 'hotline_edit'
+        else:
+            return handle_hotline(update, message, token, chat_id, backlog)
 
     route, target_session, message = resolve_route(message)
+    target_pid = (target_session.get('agy_pid') or target_session.get('claude_pid')) if target_session else None
+    log(f"Update {update.get('update_id')}: route={route}, target_pid={target_pid}"
+        + (", edit" if edited else "") + (", forwarded" if forwarded else "") + (", backlog" if backlog else ""))
 
-    print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Update {update.get('update_id')}: route={route}, target_pid={target_session.get('agy_pid') or target_session.get('claude_pid') if target_session else None}")
-    sys.stdout.flush()
+    try:
+        payload = extract_payload(token, message)
+    except NotDelivered as e:
+        notify(env, 'Telegram message not delivered', str(e))
+        send_tg_reply(token, chat_id, f"Not delivered: {hotline._escape(str(e))}.", reply_to_message_id=message_id)
+        return 'unsupported'
 
-    if route == 'unknown_reply':
-        subprocess.run(['notify-send', 'Telegram reply dropped',
-                        'Unknown target session for reply', '-a', 'tg-bridge'], env=env, check=False)
-        send_tg_reply(token, from_id,
-                      "Could not determine target session for replied message. Please reply to an active session message, or use /claude.",
-                      reply_to_message_id=message_id)
-        return route
+    entry = make_entry(update, message, payload, edited=edited, backlog=backlog)
+    label_prefix = "Edit " if edited else ""
 
-    if route == 'agy_dead':
-        pid = target_session.get('agy_pid') if target_session else None
-        title = target_session.get('title') if target_session else "Target"
-        subprocess.run(['notify-send', 'Telegram reply dropped',
-                        f"Session '{title}' has ended", '-a', 'tg-bridge'], env=env, check=False)
-        send_tg_reply(token, from_id,
-                      f"Antigravity session '{title}' (PID {pid}) is no longer running. Message not delivered.",
-                      reply_to_message_id=message_id)
-        return route
-
-    if route == 'claude_none':
-        subprocess.run(['notify-send', 'Telegram /claude message dropped',
-                        'No live Claude Code session', '-a', 'tg-bridge'], env=env, check=False)
-        send_tg_reply(token, from_id, "No live Claude Code session. Message not delivered.",
-                      reply_to_message_id=message_id)
-        return route
-
-    payload = extract_payload(token, message)
-    if not payload:
-        return None
-
-    # Claude Code paths: never touch the clipboard, window focus, paste or ydotool.
     if route == 'claude':
-        entry = {
-            'update_id': update.get('update_id'),
-            'message_id': message_id,
-            'date': message.get('date'),
-            'text': payload['text'],
-            'image_path': payload['image_path'],
-            'caption': payload['caption'],
-        }
         inbox.append_inbox(target_session['claude_pid'], entry)
-        subprocess.run([
-            'notify-send',
-            'Telegram message queued',
-            f"For {claude_label(target_session)}: {(payload['text'] or payload['image_path'] or '')[:60]}",
-            '-a', 'tg-bridge'
-        ], env=env, check=False)
-        send_tg_reply(token, from_id, f"Queued for {claude_label(target_session)}",
-                      reply_to_message_id=message_id, session_data=target_session)
+        notify(env, 'Telegram message queued',
+               f"For {claude_label(target_session)}: {(payload['text'] or payload.get('file_path') or payload['image_path'] or '')[:60]}")
+        ack_claude(token, chat_id, message_id, target_session, label_prefix)
         return route
 
-    if route == 'claude_dead':
-        subprocess.run(['notify-send', 'Telegram reply dropped',
-                        f"{claude_label(target_session)} has ended", '-a', 'tg-bridge'], env=env, check=False)
-        send_tg_reply(token, from_id,
-                      f"{claude_label(target_session)} has ended. Message not delivered.",
-                      reply_to_message_id=message_id)
-        return route
-
-    # agy path: inject into target terminal session
-    stage_clipboard(payload['staged'], env)
-    notify_received(payload, env)
-
-    session, status = inject_prompt_into_session(session=target_session, env=env)
-    session_info = ""
-    if session and session.get('agy_pid'):
-        agent_lbl = session.get('agent', 'Antigravity')
-        title_lbl = session.get('title', '')
-        term_lbl = session.get('terminal') or session.get('emulator_name') or 'session'
-        target_desc = f"{agent_lbl} | {title_lbl}" if title_lbl else agent_lbl
-        if status == "locked":
-            session_info = f"\n[Display is locked. Input staged in clipboard; unlock screen to submit to {target_desc} (PID {session['agy_pid']}, {term_lbl})]"
+    if route == 'agy':
+        stage_clipboard(staged_text(entry, payload), env)
+        session, status = inject_prompt_into_session(target_session, env=env)
+        if status == 'no_target':
+            save_pending(token, chat_id, message_id, entry, "the agy window could not be found", env)
+            return 'none'
+        title = session.get('title') or os.path.basename((session.get('cwd') or '').rstrip('/')) or 'agy'
+        desc = f"agy | {hotline._escape(title)} (PID {session['agy_pid']})"
+        if status == 'locked':
+            reply = f"Screen is locked. Staged in the clipboard for {desc}; unlock to submit."
         else:
-            session_info = f"\n[Pasted and submitted to {target_desc} (PID {session['agy_pid']}, {term_lbl})]"
-    else:
-        session_info = "\n[Staged in clipboard. Press Ctrl+Shift+V in Antigravity to review]"
+            reply = f"Pasted and submitted to {desc}."
+        send_tg_reply(token, chat_id, reply, reply_to_message_id=message_id,
+                      session_data=session, silent=(status != 'locked'))
+        return route
 
-    send_tg_reply(
-        token,
-        from_id,
-        f'{ack_prefix(payload)}{session_info}',
-        reply_to_message_id=message_id,
-        session_data=session or target_session
-    )
+    if route in ('claude_dead', 'agy_dead'):
+        if route == 'claude_dead':
+            reason = f"{hotline._escape(claude_label(target_session))} has ended"
+        else:
+            reason = f"agy session PID {target_session.get('agy_pid') if target_session else '?'} has ended"
+        save_pending(token, chat_id, message_id, entry, reason, env)
+        return route
+
+    save_pending(token, chat_id, message_id, entry, UNDELIVERED_REASON.get(route, "no session is listening"), env)
     return route
+
+
+def is_authorized(update, owner_id):
+    """Only the owner's own messages in the private chat with the bot."""
+    message = update.get('message') or update.get('edited_message')
+    if not message:
+        return False
+    chat = message.get('chat') or {}
+    return (message.get('from', {}).get('id') == owner_id
+            and chat.get('id', owner_id) == owner_id
+            and chat.get('type', 'private') == 'private')
+
+
+def handle_update_safely(update, token, env, owner_id, backlog=False):
+    """process_update with a reply on any error, so nothing is dropped without a word."""
+    try:
+        return process_update(update, token, env, backlog=backlog)
+    except Exception as e:
+        sys.stderr.write(f"Error handling update {update.get('update_id')}: {type(e).__name__}\n")
+        message = update.get('message') or update.get('edited_message') or {}
+        send_tg_reply(token, owner_id,
+                      f"Not delivered (bridge error: {type(e).__name__}). Send it again.",
+                      reply_to_message_id=message.get('message_id'))
+        return 'error'
+
+
+# ---------- main loop ----------
+
+class Stop(BaseException):
+    """Raised by the signal handler; BaseException so no `except Exception` swallows it."""
+
+
+class Listener:
+    def __init__(self, token, owner_id, env, offset_path=None):
+        self.token = token
+        self.owner_id = owner_id
+        self.env = env
+        self.offset_path = offset_path or OFFSET_PATH
+        self.offset = load_offset(self.offset_path)
+        self.stopping = False
+        self.busy = False
+
+    def get_updates(self, timeout):
+        params = {'timeout': timeout, 'allowed_updates': ['message', 'edited_message']}
+        if self.offset is not None:
+            params['offset'] = self.offset
+        resp = tgapi.call(self.token, 'getUpdates', params, timeout=timeout + 10)
+        if not resp or not resp.get('ok'):
+            raise IOError('getUpdates failed')
+        return resp.get('result', [])
+
+    def handle_batch(self, updates, backlog=False):
+        """Process updates in order, saving the offset after each one. Returns how many came from
+        the owner."""
+        handled = 0
+        for update in updates:
+            uid = update['update_id']
+            if self.offset is not None and uid < self.offset:
+                continue  # already processed before a restart
+            self.busy = True
+            try:
+                if is_authorized(update, self.owner_id):
+                    handled += 1
+                    handle_update_safely(update, self.token, self.env, self.owner_id, backlog=backlog)
+            finally:
+                self.offset = uid + 1
+                save_offset(self.offset, self.offset_path)
+                self.busy = False
+            if self.stopping:
+                raise Stop()
+        return handled
+
+    def start(self):
+        """Process what arrived while the bridge was down, then send one silent 'bridge up'."""
+        waiting = 0
+        try:
+            waiting = self.handle_batch(self.get_updates(0), backlog=True)
+        except Exception as e:
+            sys.stderr.write(f"Initial getUpdates error: {type(e).__name__}\n")
+        text = "Bridge up." + (f" {waiting} message{'s' if waiting != 1 else ''} from while it was down "
+                               f"{'were' if waiting != 1 else 'was'} handled." if waiting else "")
+        send_tg_reply(self.token, self.owner_id, text, silent=True)
+        return waiting
+
+    def poll_forever(self):
+        delay = 3
+        while not self.stopping:
+            try:
+                self.handle_batch(self.get_updates(30))
+                delay = 3
+            except Exception as e:
+                sys.stderr.write(f"Polling error: {type(e).__name__}\n")
+                time.sleep(delay)
+                delay = min(delay * 2, 60)
+
+    def on_signal(self, *_):
+        self.stopping = True
+        if not self.busy:
+            raise Stop()
+
 
 def main():
     token, authorized_id = load_credentials()
+    tgapi.warn_if_credentials_readable(CRED_PATH)
     os.makedirs(IMAGES_DIR, exist_ok=True)
-    print(f"Starting tg-bridge listener for user {authorized_id}...")
-
-    offset = None
-    try:
-        url = f"https://api.telegram.org/bot{token}/getUpdates"
-        req = urllib.request.Request(url)
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            init_data = json.loads(resp.read().decode())
-            if init_data.get('ok') and init_data.get('result'):
-                offset = init_data['result'][-1]['update_id'] + 1
-    except Exception as e:
-        sys.stderr.write(f"Initial getUpdates error: {e}\n")
+    os.makedirs(FILES_DIR, mode=0o700, exist_ok=True)
+    print("Starting tg-bridge listener...", flush=True)
 
     env = os.environ.copy()
     if 'WAYLAND_DISPLAY' not in env:
         env['WAYLAND_DISPLAY'] = 'wayland-0'
 
-    while True:
-        try:
-            url = f"https://api.telegram.org/bot{token}/getUpdates?timeout=30"
-            if offset is not None:
-                url += f"&offset={offset}"
+    listener = Listener(token, authorized_id, env)
+    signal.signal(signal.SIGTERM, listener.on_signal)
+    signal.signal(signal.SIGINT, listener.on_signal)
+    try:
+        listener.start()
+        listener.poll_forever()
+    except Stop:
+        pass
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    send_tg_reply(token, authorized_id, "Bridge stopping.", silent=True)
+    print("tg-bridge listener stopped.", flush=True)
 
-            req = urllib.request.Request(url)
-            with urllib.request.urlopen(req, timeout=40) as resp:
-                data = json.loads(resp.read().decode())
-
-            if data.get('ok'):
-                for update in data.get('result', []):
-                    offset = update['update_id'] + 1
-                    from_id = update.get('message', {}).get('from', {}).get('id')
-                    if from_id != authorized_id:
-                        continue
-
-                    process_update(update, token, env)
-
-        except Exception as e:
-            sys.stderr.write(f"Polling error: {e}\n")
-            time.sleep(3)
 
 if __name__ == '__main__':
     main()

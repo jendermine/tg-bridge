@@ -3,7 +3,6 @@ import os
 import sys
 import re
 import html
-import subprocess
 import urllib.request
 import urllib.parse
 import json
@@ -18,28 +17,15 @@ except ImportError:
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import inbox
+import tgapi
 
-CRED_PATH = os.path.expanduser('~/Documents/tg.txt')
+CRED_PATH = tgapi.CRED_PATH
 BASE_DIR = os.path.expanduser('~/.local/share/tg-bridge')
 SESSION_PATH = os.path.join(BASE_DIR, 'active_session.json')
 MESSAGE_MAP_PATH = os.path.join(BASE_DIR, 'message_map.json')
 
 def load_credentials():
-    if not os.path.exists(CRED_PATH):
-        sys.stderr.write(f"Credentials file {CRED_PATH} not found.\n")
-        sys.exit(1)
-    with open(CRED_PATH, 'r') as f:
-        lines = [line.strip() for line in f if line.strip()]
-    token = lines[0]
-    user_id = None
-    for line in lines[1:]:
-        if 'id:' in line:
-            user_id = int(line.split('id:')[1].strip())
-            break
-    if not user_id:
-        sys.stderr.write("User ID not found in credentials file.\n")
-        sys.exit(1)
-    return token, user_id
+    return tgapi.load_credentials(CRED_PATH)
 
 def get_agy_conv_info(pid, cwd=None):
     """Extract conversation ID and title from agy open file descriptors and summaries db."""
@@ -78,9 +64,9 @@ def get_agy_conv_info(pid, cwd=None):
                 pass
 
     if not title:
-        title = os.path.basename(cwd) if cwd else 'Antigravity'
+        title = os.path.basename(cwd) if cwd else 'agy'
     if not agent:
-        agent = 'Antigravity'
+        agent = 'agy'
 
     return {'conv_id': conv_id, 'title': title, 'agent': agent}
 
@@ -114,8 +100,7 @@ def record_active_session(agent_override=None, title_override=None):
         while curr.parent():
             curr = curr.parent()
             name = curr.name().lower()
-            cmd = " ".join(curr.cmdline()).lower()
-            if ("agy" in name or "agy" in cmd) and not agy_proc:
+            if inbox.is_agy_process(curr) and not agy_proc:
                 agy_proc = curr
                 try:
                     terminal = curr.terminal()
@@ -204,30 +189,23 @@ def save_message_mapping(msg_id, session_data):
     except Exception as e:
         sys.stderr.write(f"Warning: could not save message mapping: {e}\n")
 
-def send_photo(token, chat_id, photo_path, caption="", session_data=None):
-    if not os.path.exists(photo_path):
+def send_photo(token, chat_id, photo_path, caption="", session_data=None, silent=False):
+    """Send any file as a document (original quality). Goes through urllib multipart: the token is
+    never in a command line, and the caption is plain text (no "@file" or "<file" reading)."""
+    if not os.path.isfile(photo_path):
         return None
-    cmd = [
-        'curl', '-s', '-X', 'POST',
-        # sendDocument keeps original quality, sendPhoto recompresses
-        f'https://api.telegram.org/bot{token}/sendDocument',
-        '-F', f'chat_id={chat_id}',
-        '-F', f'document=@{photo_path}'
-    ]
+    params = {'chat_id': chat_id}
     if caption:
-        cmd.extend(['-F', f'caption={caption[:1024]}'])
-    try:
-        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
-        data = json.loads(res.stdout)
-        if data.get('ok'):
-            msg_id = data.get('result', {}).get('message_id')
-            if msg_id and session_data:
-                save_message_mapping(msg_id, session_data)
-            return msg_id
-        return None
-    except Exception as e:
-        sys.stderr.write(f"Telegram sendDocument error: {e}\n")
-        return None
+        params['caption'] = caption[:1024]
+    if silent:
+        params['disable_notification'] = True
+    data = tgapi.call(token, 'sendDocument', params, files={'document': photo_path}, timeout=120)
+    if data and data.get('ok'):
+        msg_id = data.get('result', {}).get('message_id')
+        if msg_id and session_data:
+            save_message_mapping(msg_id, session_data)
+        return msg_id
+    return None
 
 def markdown_to_tg_html(text: str):
     images = re.findall(r'!\[([^\]]*)\]\(([^)]+)\)', text)
@@ -268,45 +246,27 @@ def markdown_to_tg_html(text: str):
 
     return text, images
 
-def send_text_chunk(token, chat_id, text, parse_mode="HTML", session_data=None, reply_markup=None):
-    url = f"https://api.telegram.org/bot{token}/sendMessage"
+def send_text_chunk(token, chat_id, text, parse_mode="HTML", session_data=None, reply_markup=None, silent=False):
     payload = {'chat_id': chat_id, 'text': text}
     if parse_mode:
         payload['parse_mode'] = parse_mode
     if reply_markup:
-        payload['reply_markup'] = json.dumps(reply_markup)
-
-    data = urllib.parse.urlencode(payload).encode()
-    req = urllib.request.Request(url, data=data)
+        payload['reply_markup'] = reply_markup
+    if silent:
+        payload['disable_notification'] = True
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            resp_data = json.loads(resp.read().decode())
-            if resp_data.get('ok'):
-                msg_id = resp_data.get('result', {}).get('message_id')
-                if msg_id and session_data:
-                    save_message_mapping(msg_id, session_data)
-                return msg_id
-            return None
-    except urllib.error.HTTPError as e:
-        if parse_mode == "HTML":
-            fallback_payload = {'chat_id': chat_id, 'text': re.sub(r'<[^>]+>', '', text)}
-            fallback_data = urllib.parse.urlencode(fallback_payload).encode()
-            fallback_req = urllib.request.Request(url, data=fallback_data)
-            try:
-                with urllib.request.urlopen(fallback_req, timeout=15) as fresp:
-                    fresp_data = json.loads(fresp.read().decode())
-                    if fresp_data.get('ok'):
-                        msg_id = fresp_data.get('result', {}).get('message_id')
-                        if msg_id and session_data:
-                            save_message_mapping(msg_id, session_data)
-                        return msg_id
-            except Exception as fe:
-                sys.stderr.write(f"Telegram fallback send error: {fe}\n")
-        sys.stderr.write(f"Telegram send error: {e}\n")
-        return None
+        resp = tgapi.call(token, 'sendMessage', payload, timeout=15, raise_http=parse_mode == "HTML")
     except Exception as e:
-        sys.stderr.write(f"Telegram send error: {e}\n")
-        return None
+        sys.stderr.write(f"Telegram send refused as HTML ({type(e).__name__}), sending plain text\n")
+        payload.pop('parse_mode', None)
+        payload['text'] = re.sub(r'<[^>]+>', '', text)
+        resp = tgapi.call(token, 'sendMessage', payload, timeout=15)
+    if resp and resp.get('ok'):
+        msg_id = resp.get('result', {}).get('message_id')
+        if msg_id and session_data:
+            save_message_mapping(msg_id, session_data)
+        return msg_id
+    return None
 
 def _md(text):
     return markdown_to_tg_html(text)[0]
@@ -320,6 +280,15 @@ def report_icon(title):
     if re.search(r'done|finished|ready|pushed|live|passed|merged|green', t):
         return "✅"
     return "\U0001F535"
+
+def report_is_loud(title, loud=False, quiet=False):
+    """Reports are silent unless asked (--loud) or the title signals a failure or a question
+    (red or yellow icon). --quiet forces silent (the status page's Progress heartbeat)."""
+    if quiet:
+        return False
+    if loud:
+        return True
+    return report_icon(title) in ("\U0001F534", "\U0001F7E1")
 
 def split_report_items(items):
     rows = []
@@ -398,11 +367,13 @@ def status_button():
         return None
     return {'inline_keyboard': [[{'text': 'Open status', 'web_app': {'url': url}}]]}
 
-def send_widget(token, chat_id, widget_html, height, caption, session_data=None):
+def send_widget(token, chat_id, widget_html, height, caption, session_data=None, silent=False):
     """Returns the message id, or None when the widget is refused (caller falls back to text)."""
     url = f"https://api.telegram.org/bot{token}/sendWidget"
     payload = {'chat_id': chat_id, 'html': widget_html, 'height': height,
                'caption': caption[:1024], 'parse_mode': 'HTML'}
+    if silent:
+        payload['disable_notification'] = True
     req = urllib.request.Request(url, data=json.dumps(payload).encode(),
                                  headers={'Content-Type': 'application/json'})
     try:
@@ -436,6 +407,9 @@ def main():
                         help="First argument is the title, the rest are Label=value rows or plain lines")
     parser.add_argument('--card', action='store_true',
                         help="With --report: send as an HTML widget card, falling back to text")
+    parser.add_argument('--loud', action='store_true',
+                        help="Notify with sound (reports are silent unless the title signals a failure or a question)")
+    parser.add_argument('--quiet', action='store_true', help="Send silently (plain sends notify by default)")
     parser.add_argument('content', nargs='*', help="Message text or image file path")
 
     args = parser.parse_args()
@@ -445,7 +419,7 @@ def main():
     else:
         session_data = record_active_session(agent_override=args.agent, title_override=args.title)
 
-    agent_name = session_data.get('agent', 'Antigravity')
+    agent_name = session_data.get('agent', 'terminal')
     conv_title = session_data.get('title', 'Session')
 
     token, chat_id = load_credentials()
@@ -457,14 +431,17 @@ def main():
         title, items = args.content[0], args.content[1:]
         footer = None if args.no_header else f"{agent_name} \u00b7 {conv_title}"
         log_report(title, items)
+        silent = not report_is_loud(title, loud=args.loud, quiet=args.quiet)
         if args.card:
             card, height = build_report_card(title, items, footer)
             caption = f"{report_icon(title)} <b>{html.escape(title)}</b>"
-            if send_widget(token, chat_id, card, height, caption, session_data=session_data):
+            if send_widget(token, chat_id, card, height, caption, session_data=session_data, silent=silent):
                 return
         send_text_chunk(token, chat_id, build_report_text(title, items, footer),
-                        parse_mode="HTML", session_data=session_data, reply_markup=status_button())
+                        parse_mode="HTML", session_data=session_data, reply_markup=status_button(), silent=silent)
         return
+
+    silent = args.quiet and not args.loud
 
     if args.content:
         first_arg = args.content[0]
@@ -474,7 +451,7 @@ def main():
             if not args.no_header:
                 prefix = f"[{agent_name} | {conv_title}] "
                 caption_text = prefix + caption_text if caption_text else prefix.strip()
-            send_photo(token, chat_id, first_arg, caption=caption_text, session_data=session_data)
+            send_photo(token, chat_id, first_arg, caption=caption_text, session_data=session_data, silent=silent)
             return
         raw_text = " ".join(args.content)
     else:
@@ -501,25 +478,25 @@ def main():
         clean_path = img_path.replace('file://', '')
         if os.path.exists(clean_path):
             img_caption = f"[{agent_name} | {conv_title}] {alt or 'Image attachment'}"
-            send_photo(token, chat_id, clean_path, caption=img_caption, session_data=session_data)
+            send_photo(token, chat_id, clean_path, caption=img_caption, session_data=session_data, silent=silent)
 
     max_len = 3800
     if len(formatted) <= max_len:
-        send_text_chunk(token, chat_id, formatted, parse_mode="HTML", session_data=session_data)
+        send_text_chunk(token, chat_id, formatted, parse_mode="HTML", session_data=session_data, silent=silent)
     else:
         lines = formatted.split("\n")
         current_chunk = []
         current_len = 0
         for line in lines:
             if current_len + len(line) + 1 > max_len:
-                send_text_chunk(token, chat_id, "\n".join(current_chunk), parse_mode="HTML", session_data=session_data)
+                send_text_chunk(token, chat_id, "\n".join(current_chunk), parse_mode="HTML", session_data=session_data, silent=silent)
                 current_chunk = [line]
                 current_len = len(line)
             else:
                 current_chunk.append(line)
                 current_len += len(line) + 1
         if current_chunk:
-            send_text_chunk(token, chat_id, "\n".join(current_chunk), parse_mode="HTML", session_data=session_data)
+            send_text_chunk(token, chat_id, "\n".join(current_chunk), parse_mode="HTML", session_data=session_data, silent=silent)
 
 if __name__ == '__main__':
     main()

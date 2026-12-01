@@ -7,28 +7,60 @@ Commands (only from the authorized user):
   /help                  list commands
   /status                memory, load, heaviest processes, builds/pushes running
   /stop                  stop runaway work (Gradle, git push/pack, adb screenrecord)
-                         AND halt Claude: every Claude Code tool call is blocked until
-                         /resume, so nothing gets restarted
+                         and halt Claude: while the halt hook is installed, every
+                         Claude Code tool call is blocked until /resume. Without
+                         the hook it says so and only the builds are stopped
   /resume                lift the halt so Claude can work again
   /killapp               force-quit a hung Claude desktop app
   /ask [project] <msg>   ask for help, read-only. Uses Claude Code (continuing a
                          fork of the project's latest conversation) when its CLI
-                         is signed in, otherwise Antigravity (agy) in plan mode.
-                         project = a folder under ~/projects (default keyboardme)
-  /do [project] <msg>    like /ask, but Antigravity may edit files and run
+                         is signed in, otherwise agy in plan mode.
+                         project = a folder under ~/Projects (default website)
+  /do [project] <msg>    like /ask, but agy may edit files and run
                          commands in that project (accept-edits mode)
 """
 
+import glob
+import json
 import os
-import shlex
+import re
+import shutil
 import signal
 import subprocess
 import threading
 import time
 
-PROJECTS_DIR = os.path.expanduser('~/projects')
-DEFAULT_PROJECT = 'keyboardme'
-CLAUDE_BIN = os.path.expanduser('~/.local/bin/claude')
+def _projects_dir():
+    for d in ('~/Projects', '~/projects'):
+        d = os.path.expanduser(d)
+        if os.path.isdir(d):
+            return d
+    return os.path.expanduser('~/Projects')
+
+
+def _default_project(projects_dir):
+    for name in ('website',):
+        if os.path.isdir(os.path.join(projects_dir, name)):
+            return name
+    return ''
+
+
+def find_claude_bin():
+    """The Claude Code CLI: on PATH, in ~/.local/bin, or the newest copy the desktop app keeps
+    under ~/.config/Claude/claude-code/<version>/<hash>/claude."""
+    found = shutil.which('claude')
+    if found:
+        return found
+    local = os.path.expanduser('~/.local/bin/claude')
+    if os.path.exists(local):
+        return local
+    copies = [p for p in glob.glob(os.path.expanduser('~/.config/Claude/claude-code/*/*/claude'))
+              if os.access(p, os.X_OK)]
+    return max(copies, key=os.path.getmtime) if copies else None
+
+
+PROJECTS_DIR = _projects_dir()
+DEFAULT_PROJECT = _default_project(PROJECTS_DIR)
 ASK_TIMEOUT_S = 15 * 60
 TG_LIMIT = 3900
 
@@ -37,9 +69,42 @@ COMMANDS = ('/help', '/status', '/stop', '/resume', '/killapp', '/ask', '/do')
 
 # While this file exists, a Claude Code PreToolUse hook (src/halt-hook.sh, installed in
 # ~/.claude/settings.json) blocks every tool call, so agents cannot restart what /stop killed.
+# The hook is installed by the owner; this tool never edits Claude Code settings.
 HALT_FILE = os.path.expanduser('~/.local/share/tg-bridge/HALT')
+HOOK_SCRIPT = os.path.expanduser('~/.local/share/tg-bridge/halt-hook.sh')
+USER_SETTINGS = [os.path.expanduser('~/.claude/settings.json'),
+                 os.path.expanduser('~/.claude/settings.local.json'),
+                 '/etc/claude-code/managed-settings.json']
 
-# Context for Antigravity, which has none of the Claude conversation.
+
+def _settings_have_hook(path):
+    """True if this Claude Code settings file runs halt-hook.sh as a PreToolUse hook for all tools."""
+    try:
+        with open(path) as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return False
+    for group in ((data.get('hooks') or {}).get('PreToolUse') or []):
+        if not isinstance(group, dict):
+            continue
+        if group.get('matcher', '*') not in ('*', '', None):
+            continue
+        for hook in group.get('hooks') or []:
+            if isinstance(hook, dict) and 'halt-hook' in str(hook.get('command', '')):
+                return True
+    return False
+
+
+def halt_hook_installed(paths=None):
+    """The settings files that install the halt hook for every session (user or managed level)."""
+    return [p for p in (paths or USER_SETTINGS) if _settings_have_hook(p)]
+
+
+HOOK_HOWTO = ('To make /stop halt Claude, add a PreToolUse hook with matcher "*" that runs '
+              '~/.local/share/tg-bridge/halt-hook.sh to ~/.claude/settings.json (the README has the '
+              'exact lines). Only the owner does that.')
+
+# Context for agy, which has none of the Claude conversation.
 _AGY_PREAMBLE = (
     "You are answering through an emergency Telegram hotline on jen's Linux PC, because the "
     "Claude desktop app may be frozen or closed. Working directory: {cwd}. For context on "
@@ -106,8 +171,12 @@ def cmd_status():
             busy.append(f'{label}: {n}')
     lines.append('')
     lines.append('Running work: ' + (', '.join(busy) if busy else 'none'))
-    lines.append('Claude halted: ' + ('YES (send /resume)' if os.path.exists(HALT_FILE)
-                                       else 'no'))
+    hook = bool(halt_hook_installed())
+    if os.path.exists(HALT_FILE):
+        lines.append('Claude halted: ' + ('YES (send /resume)' if hook
+                                           else 'halt file set, but the hook is NOT installed'))
+    else:
+        lines.append('Claude halted: no' + ('' if hook else ' (halt hook not installed)'))
     app = len(_pids('claude-desktop'))
     lines.append(f'Claude desktop processes: {app}')
     return _pre('\n'.join(lines))
@@ -147,7 +216,11 @@ def cmd_stop():
     msg = 'Stopped: ' + (', '.join(stopped) if stopped else 'nothing was running')
     if killed:
         msg += f'\nForce-killed (ignored SIGTERM): {", ".join(killed)}'
-    msg += '\nClaude is HALTED: all its tool calls are blocked. Send /resume when ready.'
+    if halt_hook_installed():
+        msg += '\nClaude is HALTED: all its tool calls are blocked. Send /resume when ready.'
+    else:
+        msg += ('\nClaude is NOT halted: the halt hook is not installed in any Claude Code settings '
+                'file, so sessions keep working. ' + HOOK_HOWTO)
     return _escape(msg)
 
 
@@ -181,12 +254,13 @@ def _ask_worker(token, chat_id, reply_to, project, prompt, send, allow_edits=Fal
     started = time.time()
     text = None
     who = 'Claude'
-    if not allow_edits and os.path.exists(CLAUDE_BIN):
-        text = _run_agent([CLAUDE_BIN, '-c', '--fork-session', '-p', prompt], cwd)
+    claude_bin = find_claude_bin()
+    if not allow_edits and claude_bin:
+        text = _run_agent([claude_bin, '-c', '--fork-session', '-p', prompt], cwd)
         if 'Not logged in' in text or text.startswith('(failed'):
             text = None
     if text is None:
-        who = 'Antigravity' + (' (edits allowed)' if allow_edits else '')
+        who = 'agy' + (' (edits allowed)' if allow_edits else '')
         if not os.path.exists(AGY_BIN):
             text = 'Neither a signed-in Claude Code CLI nor agy is available.'
         else:
@@ -206,16 +280,20 @@ def _ask_worker(token, chat_id, reply_to, project, prompt, send, allow_edits=Fal
 def cmd_ask(args, token, chat_id, reply_to, send, allow_edits=False):
     parts = args.split(maxsplit=1)
     project = DEFAULT_PROJECT
-    if parts and os.path.isdir(os.path.join(PROJECTS_DIR, parts[0])) and len(parts) > 1:
+    # a project is a plain folder name under PROJECTS_DIR, never a path
+    if (parts and len(parts) > 1 and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', parts[0])
+            and os.path.isdir(os.path.join(PROJECTS_DIR, parts[0]))):
         project, args = parts[0], parts[1]
     prompt = args.strip()
     if not prompt:
         return 'Usage: /ask [project] your message'
+    if not project or not os.path.isdir(os.path.join(PROJECTS_DIR, project)):
+        return _escape(f'No project folder to work in: give a folder name under {PROJECTS_DIR} first.')
     threading.Thread(target=_ask_worker,
                      args=(token, chat_id, reply_to, project, prompt, send, allow_edits),
                      daemon=True).start()
     if allow_edits:
-        return f'Working on it in {_escape(project)} (Antigravity, edits allowed). Reply comes here.'
+        return f'Working on it in {_escape(project)} (agy, edits allowed). Reply comes here.'
     return f'Looking into it in {_escape(project)} (read-only). Reply comes here.'
 
 
