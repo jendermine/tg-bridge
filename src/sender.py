@@ -485,6 +485,12 @@ def main():
 
     formatted, images = markdown_to_tg_html(raw_text)
 
+    # plain messages show on the status page too: first line as the title, the next few lines under it
+    if not args.no_record:
+        plain = [re.sub(r'[*`_]', '', l).strip() for l in raw_text.splitlines() if l.strip()]
+        if plain:
+            log_report(plain[0][:120], [l[:200] for l in plain[1:7]])
+
     # Attach conversation header
     if not args.no_header:
         header = f"<b>[Agent: {html.escape(agent_name)} | {html.escape(conv_title)}]</b>\n\n"

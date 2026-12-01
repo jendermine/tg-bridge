@@ -186,6 +186,7 @@ def resolve_route(message):
          - No Claude session -> 'claude_none'
       3. Unprefixed new message:
          - Active agy session -> 'agy'
+         - No agy session, live Claude session -> 'claude'
     """
     reply_to = message.get('reply_to_message')
     if reply_to:
@@ -202,6 +203,11 @@ def resolve_route(message):
                     return 'agy', target_session, message
                 return 'agy_dead', mapped, message
         else:
+            # a reply to a message with no recorded sender (a status report, the pinned status, an ack):
+            # hand it to the live Claude Code session rather than drop it
+            session = inbox.latest_live_claude_session()
+            if session:
+                return 'claude', session, message
             return 'unknown_reply', None, message
 
     prefixed = strip_claude_prefix(message)
@@ -209,7 +215,14 @@ def resolve_route(message):
         session = inbox.latest_live_claude_session()
         return ('claude' if session else 'claude_none'), session, prefixed
 
-    return 'agy', resolve_target_session(), message
+    agy = resolve_target_session()
+    if not agy:
+        # no agy session to paste into: a plain message goes to the most recently active Claude Code session,
+        # so the owner can just type without "/claude" or replying to a message
+        session = inbox.latest_live_claude_session()
+        if session:
+            return 'claude', session, message
+    return 'agy', agy, message
 
 def resolve_target_session():
     """Identify the active agy session communicating with tg-bridge or active on system."""

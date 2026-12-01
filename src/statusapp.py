@@ -100,7 +100,7 @@ def recent_reports(limit=8):
 
 def build_status():
     path = newest_checklist()
-    data = {'now': int(time.time()), 'reports': recent_reports(), 'checklist': None}
+    data = {'now': int(time.time()), 'reports': recent_reports(), 'checklist': None, 'working': working_now()}
     if path:
         try:
             data['checklist'] = parse_checklist(path)
@@ -132,6 +132,168 @@ def verify_init_data(init_data, token, owner_id, now=None):
     except (ValueError, AttributeError):
         return False
     return 0 <= age <= MAX_AUTH_AGE and user_id == owner_id
+
+
+PIN_PATH = os.path.join(BASE_DIR, 'status_pin.json')
+_work_cache = {'at': 0, 'rows': []}
+
+
+def _git(path, *args):
+    try:
+        out = subprocess.run(['git', '-C', path] + list(args), capture_output=True, text=True, timeout=20)
+        return out.stdout if out.returncode == 0 else ''
+    except Exception:
+        return ''
+
+
+def working_now(max_age=24 * 3600):
+    """Worktrees of the configured repos that hold unmerged work touched in the last day."""
+    now = time.time()
+    if now - _work_cache['at'] < 120:
+        return _work_cache['rows']
+    cfg = load_config()
+    labels = cfg.get('labels', {})
+    rows = []
+    for repo in cfg.get('repos', []):
+        repo = os.path.expanduser(repo)
+        trees = [l[9:] for l in _git(repo, 'worktree', 'list', '--porcelain').splitlines() if l.startswith('worktree ')]
+        for tree in trees:
+            if os.path.realpath(tree) == os.path.realpath(repo):
+                continue
+            dirty = [l[3:].split(' -> ')[-1].strip('"') for l in _git(tree, 'status', '--porcelain').splitlines()]
+            ahead = int(_git(tree, 'rev-list', '--count', 'main..HEAD').strip() or 0)
+            if not dirty and not ahead:
+                continue
+            last = int(_git(tree, 'log', '-1', '--format=%ct').strip() or 0) if ahead else 0
+            for rel in dirty[:400]:
+                try:
+                    last = max(last, int(os.path.getmtime(os.path.join(tree, rel))))
+                except OSError:
+                    pass
+            if now - last > max_age:
+                continue
+            name = os.path.basename(tree)
+            rows.append({'name': labels.get(name, name), 'files': len(dirty), 'commits': ahead, 'last': last})
+    rows.sort(key=lambda r: -r['last'])
+    _work_cache.update(at=now, rows=rows)
+    return rows
+
+
+def _plural(n, one, many):
+    return f"{n} {one if n == 1 else many}"
+
+
+def _age(seconds):
+    if seconds < 600:
+        return "active now"
+    if seconds < 5400:
+        return f"quiet for {int(seconds // 300) * 5} min"
+    return f"quiet for {int(seconds // 3600)} h"
+
+
+def summary_lines(status):
+    """(headline, plain lines) shared by the pinned message and the regular progress report."""
+    c = status.get('checklist')
+    items = [i for s in c['sections'] for i in s['items']] if c else []
+    count = {k: sum(1 for i in items if i['state'] == k) for k in ('done', 'doing', 'todo', 'ask', 'blocked')}
+    need = [i['text'] for i in items if i['state'] in ('ask', 'blocked')]
+    total = len(items)
+    if need:
+        head = "One thing needs you" if len(need) == 1 else f"{len(need)} things need you"
+    elif total and count['done'] == total:
+        head = f"All {total} done"
+    else:
+        head = f"{count['done']} of {total} done"
+    lines = [("Checklist", f"{count['done']} of {total} done, {count['doing']} in progress, {count['todo']} not started")]
+    for text in need[:5]:
+        lines.append(("Needs you", re.sub(r'[`*]', '', text)[:160]))
+    for row in status.get('working', [])[:6]:
+        bits = []
+        if row['commits']:
+            bits.append(_plural(row['commits'], 'commit', 'commits'))
+        if row['files']:
+            bits.append(_plural(row['files'], 'file changed', 'files changed'))
+        lines.append((row['name'], f"{', '.join(bits)}, {_age(status['now'] - row['last'])}"))
+    return head, lines
+
+
+def pinned_text(status):
+    head, lines = summary_lines(status)
+    out = [f"<b>{sender.html.escape(head)}</b>"]
+    for label, value in lines:
+        out.append("")
+        out.append(f"<b>{sender.html.escape(label)}</b>")
+        out.append(sender.html.escape(value))
+    return "\n".join(out)
+
+
+def bot_result(token, method, payload):
+    """Like bot_call but returns the result object, or None."""
+    req = urllib.request.Request(f"https://api.telegram.org/bot{token}/{method}",
+                                 data=json.dumps(payload).encode(),
+                                 headers={'Content-Type': 'application/json'})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode())
+            return data.get('result') if data.get('ok') else None
+    except urllib.error.HTTPError as e:
+        try:
+            desc = json.loads(e.read().decode()).get('description', '')
+        except Exception:
+            desc = ''
+        if 'not modified' not in desc:
+            sys.stderr.write(f"Telegram {method} refused: {e.code} {desc[:80]}\n")
+        return None
+    except Exception as e:
+        sys.stderr.write(f"Telegram {method} failed: {type(e).__name__}\n")
+        return None
+
+
+def keep_pinned(token, owner_id, stop):
+    """One pinned message that always shows the current state, edited in place without a
+    notification, plus a progress report at most every `heartbeat_minutes` when something moved."""
+    try:
+        with open(PIN_PATH) as f:
+            state = json.load(f)
+    except Exception:
+        state = {}
+    while not stop.wait(20 if not state.get('message_id') else 60):
+        try:
+            status = build_status()
+            if not status.get('checklist'):
+                continue
+            text = pinned_text(status)
+            stamp = time.strftime('%H:%M')
+            markup = sender.status_button()
+            key = text + (markup['inline_keyboard'][0][0]['web_app']['url'] if markup else '')
+            if key != state.get('key'):
+                body = {'chat_id': owner_id, 'text': f"{text}\n\n<i>Updated {stamp}</i>", 'parse_mode': 'HTML'}
+                if markup:
+                    body['reply_markup'] = markup
+                done = False
+                if state.get('message_id'):
+                    done = bot_result(token, 'editMessageText', dict(body, message_id=state['message_id'])) is not None
+                if not done:
+                    sent = bot_result(token, 'sendMessage', dict(body, disable_notification=True))
+                    if sent:
+                        state['message_id'] = sent['message_id']
+                        bot_call(token, 'pinChatMessage', {'chat_id': owner_id, 'message_id': sent['message_id'],
+                                                           'disable_notification': True})
+                        done = True
+                if done:
+                    state['key'] = key
+            minutes = load_config().get('heartbeat_minutes', 30)
+            if minutes and text != state.get('beat_text') and time.time() - state.get('beat_at', 0) >= minutes * 60:
+                if state.get('beat_text') is not None:
+                    head, lines = summary_lines(status)
+                    subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.realpath(__file__)), 'sender.py'),
+                                    '--report', '--no-record', '--no-header', f"Progress: {head}"] +
+                                   [f"{label}={value}" for label, value in lines], timeout=40)
+                state['beat_text'], state['beat_at'] = text, time.time()
+            with open(PIN_PATH, 'w') as f:
+                json.dump(state, f)
+        except Exception as e:
+            sys.stderr.write(f"pinned status error: {type(e).__name__}: {e}\n")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -270,6 +432,7 @@ def main():
     signal.signal(signal.SIGINT, shutdown)
     if '--no-tunnel' not in sys.argv:
         threading.Thread(target=run_tunnel, args=(token, owner_id, stop), daemon=True).start()
+        threading.Thread(target=keep_pinned, args=(token, owner_id, stop), daemon=True).start()
     try:
         httpd.serve_forever()
     finally:

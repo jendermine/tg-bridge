@@ -7,62 +7,134 @@
 <title>Status</title>
 <script src="https://telegram.org/js/telegram-web-app.js?65"></script>
 <style>
+/* Operate surface inside Telegram: the host's own type and ground, state colour only where it
+   carries meaning, and one signature element: the day drawn as a strip, one cell per task. */
 :root{
-  --bg:var(--tg-theme-secondary-bg-color,#f1f2f4);
-  --card:var(--tg-theme-section-bg-color,var(--tg-theme-bg-color,#fff));
-  --text:var(--tg-theme-text-color,#111);
-  --hint:var(--tg-theme-hint-color,#7a7f87);
-  --line:var(--tg-theme-section-separator-color,rgba(128,128,128,.22));
-  --accent:var(--tg-theme-button-color,#2f7de1);
-  --ok:#2e9e5b;--warn:#d98a00;--bad:#d64545;
+  --font-body:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+  --color-paper:var(--tg-theme-bg-color,oklch(0.99 0.002 250));
+  --color-ink:var(--tg-theme-text-color,oklch(0.22 0.01 250));
+  --color-muted:var(--tg-theme-hint-color,oklch(0.52 0.015 250));
+  --color-rule:var(--tg-theme-section-separator-color,oklch(0.9 0.005 250));
+  --color-accent:var(--tg-theme-button-color,oklch(0.58 0.16 255));
+  --color-ok:oklch(0.56 0.14 152);
+  --color-warn:oklch(0.62 0.15 62);
+  --color-bad:oklch(0.56 0.2 27);
+  --color-empty:color-mix(in oklch,var(--color-ink) 13%,var(--color-paper));
+  --color-warn-wash:color-mix(in oklch,var(--color-warn) 11%,var(--color-paper));
+  --color-select:color-mix(in oklch,var(--color-accent) 28%,var(--color-paper));
+  --space-1:4px;--space-2:8px;--space-3:12px;--space-4:16px;--space-5:24px;--space-6:36px;
+  --radius-cell:3px;--radius-block:12px;
+  --ease-out:cubic-bezier(.16,1,.3,1);
+  --dur-fill:420ms;
+}
+:root[data-scheme="dark"]{
+  --color-paper:var(--tg-theme-bg-color,oklch(0.2 0.01 250));
+  --color-ink:var(--tg-theme-text-color,oklch(0.95 0.005 250));
+  --color-muted:var(--tg-theme-hint-color,oklch(0.68 0.015 250));
+  --color-rule:var(--tg-theme-section-separator-color,oklch(0.32 0.01 250));
+  --color-ok:oklch(0.72 0.15 152);
+  --color-warn:oklch(0.78 0.14 75);
+  --color-bad:oklch(0.7 0.17 27);
 }
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--text);font:15px/1.4 system-ui,-apple-system,Roboto,sans-serif;
-  padding:12px 12px calc(20px + env(safe-area-inset-bottom));-webkit-text-size-adjust:100%}
-h1{font-size:19px;margin:4px 4px 2px}
-.sub{color:var(--hint);font-size:12.5px;margin:0 4px 12px}
-.tiles{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-bottom:12px}
-.tile{background:var(--card);border-radius:12px;padding:10px 6px;text-align:center}
-.tile b{display:block;font-size:20px;font-variant-numeric:tabular-nums}
-.tile span{font-size:11.5px;color:var(--hint)}
-.bar{height:6px;border-radius:3px;background:var(--line);overflow:hidden;margin:0 4px 14px;display:flex}
-.bar i{display:block;height:100%}
-.card{background:var(--card);border-radius:12px;margin-bottom:12px;overflow:hidden}
-.card h2{font-size:12.5px;font-weight:600;text-transform:uppercase;letter-spacing:.03em;color:var(--hint);
-  margin:0;padding:10px 14px 6px;display:flex;justify-content:space-between;gap:8px}
-.card h2 em{font-style:normal;font-weight:500;text-transform:none;letter-spacing:0;white-space:nowrap}
-.row{display:flex;gap:10px;padding:9px 14px;border-top:1px solid var(--line);align-items:flex-start}
-.row:first-of-type{border-top:0}
-.dot{flex:0 0 18px;height:18px;margin-top:1px;border-radius:50%;display:grid;place-items:center;
-  font-size:11px;font-weight:700;color:#fff}
-.todo .dot{background:transparent;border:1.5px solid var(--hint)}
-.doing .dot{background:var(--accent)}
-.done .dot{background:var(--ok)}
-.ask .dot{background:var(--warn)}
-.blocked .dot{background:var(--bad)}
-.done .t{color:var(--hint)}
-.t{flex:1;min-width:0;overflow-wrap:anywhere}
-.rep b{display:block}
-.rep small,.log small{color:var(--hint);font-size:12.5px;display:block}
-.kv{font-size:13.5px;margin-top:2px}
-.kv span{color:var(--hint)}
-.msg{text-align:center;color:var(--hint);padding:48px 16px}
-.need h2{color:var(--warn)}
+html,body{overflow-x:clip}
+body{margin:0;background:var(--color-paper);color:var(--color-ink);font:16px/1.45 var(--font-body);
+  -webkit-text-size-adjust:100%;font-variant-numeric:tabular-nums;
+  padding:var(--space-5) var(--space-4) calc(var(--space-6) + env(safe-area-inset-bottom))}
+::selection{background:var(--color-select)}
+main{max-width:560px;margin:0 auto}
+h1{font-size:28px;line-height:1.12;font-weight:680;letter-spacing:-0.02em;margin:0;text-wrap:balance;
+  overflow-wrap:break-word;min-width:0}
+.lede{margin:var(--space-2) 0 0;color:var(--color-muted);font-size:15px}
+
+/* the strip: one cell per task, grouped by section */
+.strip{display:flex;gap:var(--space-2);margin:var(--space-5) 0 var(--space-3)}
+.grp{display:flex;gap:2px;min-width:0;padding:0;border:0;background:none;cursor:pointer;
+  border-radius:var(--radius-cell);-webkit-tap-highlight-color:transparent}
+.grp:focus-visible{outline:2px solid var(--color-accent);outline-offset:3px}
+.cell{flex:1;min-width:0;height:30px;border-radius:var(--radius-cell);background:var(--color-empty);
+  transform-origin:bottom}
+.cell.done{background:var(--color-ok)}
+.cell.doing{background:var(--color-accent)}
+.cell.ask{background:var(--color-warn)}
+.cell.blocked{background:var(--color-bad)}
+.strip.fresh .cell{animation:fill var(--dur-fill) var(--ease-out) backwards;animation-delay:calc(var(--i) * 22ms)}
+@keyframes fill{from{transform:scaleY(.25);opacity:.2}}
+.key{display:flex;flex-wrap:wrap;gap:var(--space-1) var(--space-4);margin:0 0 var(--space-6);padding:0;list-style:none;
+  font-size:14px;color:var(--color-muted)}
+.key li{display:flex;align-items:center;gap:6px}
+.key b{color:var(--color-ink);font-weight:600}
+.sw{width:10px;height:10px;border-radius:2px;background:var(--color-empty)}
+.sw.done{background:var(--color-ok)}.sw.doing{background:var(--color-accent)}
+.sw.ask{background:var(--color-warn)}.sw.blocked{background:var(--color-bad)}
+
+h2{font-size:15px;font-weight:650;margin:var(--space-6) 0 var(--space-1);display:flex;justify-content:space-between;
+  align-items:baseline;gap:var(--space-3);scroll-margin-top:var(--space-4)}
+h2 span{font-weight:400;color:var(--color-muted);font-size:14px;white-space:nowrap}
+ul.rows{list-style:none;margin:0;padding:0}
+.row{display:flex;gap:var(--space-3);padding:11px 0;border-top:1px solid var(--color-rule);align-items:flex-start}
+.rows .row:first-child{border-top:0}
+.ico{flex:0 0 20px;width:20px;height:20px;margin-top:1.5px;color:var(--color-muted)}
+.done .ico{color:var(--color-ok)}.doing .ico{color:var(--color-accent)}
+.ask .ico{color:var(--color-warn)}.blocked .ico{color:var(--color-bad)}
+.txt{flex:1;min-width:0;overflow-wrap:anywhere}
+.done .txt{color:var(--color-muted)}
+
+.need{background:var(--color-warn-wash);border:1px solid color-mix(in oklch,var(--color-warn) 45%,var(--color-paper));
+  border-radius:var(--radius-block);padding:var(--space-3) var(--space-4) var(--space-1);margin-bottom:var(--space-2)}
+.need h2{margin-top:0}
+.need .row{border-top-color:color-mix(in oklch,var(--color-warn) 28%,var(--color-paper))}
+
+.rep{display:block}
+.rep .head{display:flex;justify-content:space-between;gap:var(--space-3);align-items:baseline}
+.rep .head b{font-weight:600;min-width:0;overflow-wrap:anywhere}
+.when{color:var(--color-muted);font-size:14px;white-space:nowrap}
+dl{display:grid;grid-template-columns:minmax(0,30%) minmax(0,1fr);gap:2px var(--space-3);margin:var(--space-1) 0 0;font-size:15px}
+dt{color:var(--color-muted);overflow-wrap:anywhere}
+dd{margin:0;overflow-wrap:anywhere}
+dd.wide{grid-column:1 / -1}
+.sub{color:var(--color-muted);font-size:15px}
+.note{color:var(--color-muted);padding:var(--space-6) 0;font-size:16px}
+@media (prefers-reduced-motion:reduce){.strip.fresh .cell{animation:none}}
 </style>
 </head>
 <body>
-<div id="app"><div class="msg">Loading…</div></div>
+<main id="app"><p class="note">Loading the checklist.</p></main>
+<noscript><p class="note">This page needs scripting. Open it from the bot in Telegram.</p></noscript>
 <script>
 (function () {
   var tg = window.Telegram && window.Telegram.WebApp;
   var app = document.getElementById('app');
-  var MARK = {todo: '', doing: '…', done: '✓', ask: '?', blocked: '!'};
+  var first = true;
+  var NAME = {done: 'done', doing: 'in progress', todo: 'not started', ask: 'needs your answer', blocked: 'blocked'};
+  // one stroke weight, one grid: authored icons, never glyphs
+  var PATH = {
+    todo: '<circle cx="10" cy="10" r="7.25"/>',
+    doing: '<circle cx="10" cy="10" r="7.25"/><path d="M10 5.6V10l2.9 1.9"/>',
+    done: '<circle cx="10" cy="10" r="7.25"/><path d="M6.6 10.3l2.3 2.3 4.6-5"/>',
+    ask: '<circle cx="10" cy="10" r="7.25"/><path d="M7.9 8.1a2.2 2.2 0 1 1 3.3 1.9c-.8.5-1.2.9-1.2 1.7"/><path d="M10 14.1v.1"/>',
+    blocked: '<path d="M10 2.9l7.3 13H2.7z"/><path d="M10 8.2v3.4"/><path d="M10 13.9v.1"/>'
+  };
 
   function el(tag, cls, text) {
     var n = document.createElement(tag);
     if (cls) n.className = cls;
     if (text != null) n.textContent = text;
     return n;
+  }
+  function icon(state) {
+    var s = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    s.setAttribute('viewBox', '0 0 20 20');
+    s.setAttribute('class', 'ico');
+    s.setAttribute('fill', 'none');
+    s.setAttribute('stroke', 'currentColor');
+    s.setAttribute('stroke-width', '1.6');
+    s.setAttribute('stroke-linecap', 'round');
+    s.setAttribute('stroke-linejoin', 'round');
+    s.setAttribute('role', 'img');
+    s.setAttribute('aria-label', NAME[state]);
+    s.innerHTML = PATH[state];
+    return s;
   }
   function ago(ts, now) {
     var s = Math.max(0, now - ts);
@@ -72,112 +144,166 @@ h1{font-size:19px;margin:4px 4px 2px}
     return Math.round(s / 86400) + ' d ago';
   }
   function clean(text) { return text.replace(/[`*]/g, ''); }
+  function sectionName(title) { return clean(title).replace(/^\d+\.\s*/, ''); }
+  function plural(n, one, many) { return n + ' ' + (n === 1 ? one : many); }
+  function note(text) {
+    app.textContent = '';
+    app.appendChild(el('p', 'note', text));
+  }
   function itemRow(item) {
-    var r = el('div', 'row ' + item.state);
-    r.appendChild(el('div', 'dot', MARK[item.state]));
-    r.appendChild(el('div', 't', clean(item.text)));
+    var r = el('li', 'row ' + item.state);
+    r.appendChild(icon(item.state));
+    r.appendChild(el('span', 'txt', clean(item.text)));
     return r;
   }
-  function message(text) {
-    app.textContent = '';
-    app.appendChild(el('div', 'msg', text));
+  function heading(text, side, id) {
+    var h = el('h2', '', text);
+    if (id) h.id = id;
+    if (side) h.appendChild(el('span', '', side));
+    return h;
   }
 
   function render(d) {
-    app.textContent = '';
     var c = d.checklist;
-    if (!c) { message(d.error || 'No checklist file is configured.'); }
-    else {
-      var count = {todo: 0, doing: 0, done: 0, ask: 0, blocked: 0}, need = [];
-      c.sections.forEach(function (s) {
-        s.items.forEach(function (i) {
-          count[i.state]++;
-          if (i.state === 'ask' || i.state === 'blocked') need.push(i);
-        });
+    if (!c) { note(d.error || 'No checklist file is set up for this page yet.'); return; }
+    app.textContent = '';
+    var count = {todo: 0, doing: 0, done: 0, ask: 0, blocked: 0}, need = [];
+    var sections = c.sections.filter(function (s) { return s.items.length; });
+    sections.forEach(function (s) {
+      s.items.forEach(function (i) {
+        count[i.state]++;
+        if (i.state === 'ask' || i.state === 'blocked') need.push(i);
       });
-      var total = count.todo + count.doing + count.done + count.ask + count.blocked;
-      app.appendChild(el('h1', '', clean(c.title)));
-      app.appendChild(el('p', 'sub', 'Checklist changed ' + ago(c.updated, d.now)));
+    });
+    var total = count.todo + count.doing + count.done + count.ask + count.blocked;
 
-      var tiles = el('div', 'tiles');
-      [['done', 'Done'], ['doing', 'In progress'], ['todo', 'Not started'], ['ask', 'Need you']].forEach(function (p) {
-        var t = el('div', 'tile');
-        t.appendChild(el('b', '', String(p[0] === 'ask' ? count.ask + count.blocked : count[p[0]])));
-        t.appendChild(el('span', '', p[1]));
-        tiles.appendChild(t);
-      });
-      app.appendChild(tiles);
+    var headline;
+    if (need.length) headline = need.length === 1 ? 'One thing needs you.' : need.length + ' things need you.';
+    else if (total && count.done === total) headline = 'All ' + total + ' done.';
+    else headline = count.done + ' of ' + total + ' done.';
+    app.appendChild(el('h1', '', headline));
+    var lede = need.length ? count.done + ' of ' + total + ' done, ' + count.doing + ' in progress. ' :
+      (count.doing ? count.doing + ' in progress. ' : '');
+    app.appendChild(el('p', 'lede', lede + 'Checklist changed ' + ago(c.updated, d.now) + '.'));
 
-      var bar = el('div', 'bar');
-      [['done', 'var(--ok)'], ['doing', 'var(--accent)'], ['ask', 'var(--warn)'], ['blocked', 'var(--bad)']].forEach(function (p) {
-        if (!total || !count[p[0]]) return;
-        var seg = el('i');
-        seg.style.width = (100 * count[p[0]] / total) + '%';
-        seg.style.background = p[1];
-        bar.appendChild(seg);
+    var strip = el('div', 'strip' + (first ? ' fresh' : '')), n = 0;
+    sections.forEach(function (s, si) {
+      var done = s.items.filter(function (i) { return i.state === 'done'; }).length;
+      var g = el('button', 'grp');
+      g.type = 'button';
+      g.style.flex = s.items.length + ' 1 0';
+      g.setAttribute('aria-label', sectionName(s.title) + ': ' + done + ' of ' + s.items.length + ' done');
+      s.items.forEach(function (i) {
+        var cell = el('span', 'cell ' + i.state);
+        cell.style.setProperty('--i', n++);
+        g.appendChild(cell);
       });
-      app.appendChild(bar);
+      g.addEventListener('click', function () {
+        var target = document.getElementById('sec-' + si);
+        var calm = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        if (target) target.scrollIntoView({behavior: calm ? 'auto' : 'smooth', block: 'start'});
+      });
+      strip.appendChild(g);
+    });
+    app.appendChild(strip);
 
-      if (need.length) {
-        var nc = el('div', 'card need');
-        nc.appendChild(el('h2', '', 'Needs you'));
-        need.forEach(function (i) { nc.appendChild(itemRow(i)); });
-        app.appendChild(nc);
-      }
-      c.sections.forEach(function (s) {
-        if (!s.items.length) return;
-        var card = el('div', 'card'), h = el('h2', '', clean(s.title));
-        var done = s.items.filter(function (i) { return i.state === 'done'; }).length;
-        h.appendChild(el('em', '', done + ' of ' + s.items.length));
-        card.appendChild(h);
-        s.items.forEach(function (i) { card.appendChild(itemRow(i)); });
-        app.appendChild(card);
-      });
+    var key = el('ul', 'key');
+    [['done', 'done'], ['doing', 'in progress'], ['todo', 'not started'], ['ask', 'need you'], ['blocked', 'blocked']].forEach(function (p) {
+      if (!count[p[0]] && (p[0] === 'ask' || p[0] === 'blocked')) return;
+      var li = el('li');
+      li.appendChild(el('span', 'sw ' + p[0]));
+      li.appendChild(el('b', '', String(count[p[0]])));
+      li.appendChild(document.createTextNode(p[1]));
+      key.appendChild(li);
+    });
+    app.appendChild(key);
+
+    if (need.length) {
+      var box = el('section', 'need');
+      box.appendChild(heading('Needs you'));
+      var nl = el('ul', 'rows');
+      need.forEach(function (i) { nl.appendChild(itemRow(i)); });
+      box.appendChild(nl);
+      app.appendChild(box);
     }
+    if (d.working && d.working.length) {
+      app.appendChild(heading('Working now'));
+      var wl = el('ul', 'rows');
+      d.working.forEach(function (w) {
+        var li = el('li', 'row rep'), head = el('div', 'head'), bits = [];
+        if (w.commits) bits.push(plural(w.commits, 'commit', 'commits'));
+        if (w.files) bits.push(plural(w.files, 'file changed', 'files changed'));
+        head.appendChild(el('b', '', w.name));
+        head.appendChild(el('span', 'when', ago(w.last, d.now)));
+        li.appendChild(head);
+        li.appendChild(el('div', 'sub', bits.join(', ')));
+        wl.appendChild(li);
+      });
+      app.appendChild(wl);
+    }
+    sections.forEach(function (s, si) {
+      var done = s.items.filter(function (i) { return i.state === 'done'; }).length;
+      app.appendChild(heading(sectionName(s.title), done + ' of ' + s.items.length, 'sec-' + si));
+      var list = el('ul', 'rows');
+      s.items.forEach(function (i) { list.appendChild(itemRow(i)); });
+      app.appendChild(list);
+    });
 
     if (d.reports && d.reports.length) {
-      var rc = el('div', 'card');
-      rc.appendChild(el('h2', '', 'Latest reports'));
+      app.appendChild(heading('Latest reports'));
+      var rl = el('ul', 'rows');
       d.reports.forEach(function (r) {
-        var row = el('div', 'row rep'), t = el('div', 't');
-        t.appendChild(el('b', '', r.title));
-        (r.rows || []).forEach(function (kv) {
-          var line = el('div', 'kv');
-          if (kv[0]) line.appendChild(el('span', '', kv[0] + ': '));
-          line.appendChild(document.createTextNode(kv[1]));
-          t.appendChild(line);
-        });
-        t.appendChild(el('small', '', ago(r.ts, d.now)));
-        row.appendChild(t);
-        rc.appendChild(row);
+        var li = el('li', 'row rep'), head = el('div', 'head');
+        head.appendChild(el('b', '', r.title));
+        head.appendChild(el('span', 'when', ago(r.ts, d.now)));
+        li.appendChild(head);
+        if (r.rows && r.rows.length) {
+          var dl = el('dl');
+          r.rows.forEach(function (kv) {
+            if (kv[0]) { dl.appendChild(el('dt', '', kv[0])); dl.appendChild(el('dd', '', kv[1])); }
+            else dl.appendChild(el('dd', 'wide', kv[1]));
+          });
+          li.appendChild(dl);
+        }
+        rl.appendChild(li);
       });
-      app.appendChild(rc);
+      app.appendChild(rl);
     }
-    if (c && c.log.length) {
-      var lc = el('div', 'card');
-      lc.appendChild(el('h2', '', 'Log'));
+    if (c.log.length) {
+      app.appendChild(heading('Log'));
+      var ll = el('ul', 'rows');
       c.log.forEach(function (l) {
-        var row = el('div', 'row log');
-        row.appendChild(el('div', 't', clean(l)));
-        lc.appendChild(row);
+        var li = el('li', 'row');
+        li.appendChild(el('span', 'txt', clean(l)));
+        ll.appendChild(li);
       });
-      app.appendChild(lc);
+      app.appendChild(ll);
     }
+    first = false;
   }
 
   function load() {
-    if (!tg || !tg.initData) { message('Open this page from the bot in Telegram.'); return; }
+    if (!tg || !tg.initData) { note('Open this page from the bot in Telegram.'); return; }
     fetch('/api/status', {headers: {'X-Tg-Init-Data': tg.initData}, cache: 'no-store'})
       .then(function (r) {
-        if (r.status === 401) { message('This page is only for the bot’s owner. Close it and open it again from the bot.'); return null; }
+        if (r.status === 401) { note('This page opens only for the bot’s owner. Close it and open it again from the bot.'); return null; }
         if (!r.ok) throw new Error('bad status');
         return r.json();
       })
       .then(function (d) { if (d) render(d); })
-      .catch(function () { if (!app.querySelector('.card')) message('Could not load. Is the laptop on?'); });
+      .catch(function () { if (!app.querySelector('h1')) note('Could not load the status. Check that the laptop is on, then reopen.'); });
   }
 
-  if (tg) { tg.ready(); tg.expand(); }
+  function scheme() {
+    var dark = tg && tg.colorScheme ? tg.colorScheme === 'dark' : window.matchMedia('(prefers-color-scheme: dark)').matches;
+    document.documentElement.dataset.scheme = dark ? 'dark' : 'light';
+  }
+  scheme();
+  if (tg) {
+    tg.ready();
+    tg.expand();
+    if (tg.onEvent) tg.onEvent('themeChanged', scheme);
+  }
   load();
   setInterval(function () { if (!document.hidden) load(); }, 30000);
   document.addEventListener('visibilitychange', function () { if (!document.hidden) load(); });
