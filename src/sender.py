@@ -306,6 +306,94 @@ def send_text_chunk(token, chat_id, text, parse_mode="HTML", session_data=None):
         sys.stderr.write(f"Telegram send error: {e}\n")
         return None
 
+def _md(text):
+    return markdown_to_tg_html(text)[0]
+
+def report_icon(title):
+    t = title.lower()
+    if re.search(r'fail|error|broke|blocked|down\b', t):
+        return "\U0001F534"
+    if re.search(r'need|waiting|decision|question|\?', t):
+        return "\U0001F7E1"
+    if re.search(r'done|finished|ready|pushed|live|passed|merged|green', t):
+        return "✅"
+    return "\U0001F535"
+
+def split_report_items(items):
+    rows = []
+    for item in items:
+        if '=' in item:
+            label, value = item.split('=', 1)
+            rows.append((label.strip(), value.strip()))
+        else:
+            rows.append((None, item.strip()))
+    return rows
+
+def build_report_text(title, items, footer=None):
+    """Title line, then a bold label with its value underneath, one blank line between rows."""
+    out = [f"{report_icon(title)} <b>{_md(title)}</b>"]
+    for label, value in split_report_items(items):
+        out.append("")
+        if label:
+            out.append(f"<b>{_md(label)}</b>")
+        out.append(_md(value))
+    if footer:
+        out.append("")
+        out.append(f"<i>{html.escape(footer)}</i>")
+    return "\n".join(out)
+
+CARD_CSS = (
+    ":root{color-scheme:light dark}"
+    "body{margin:0;padding:14px 16px;font:15px/1.4 system-ui,-apple-system,Roboto,sans-serif}"
+    "h1{font-size:17px;margin:0 0 8px}"
+    ".r{display:flex;gap:12px;padding:8px 0;border-top:1px solid rgba(128,128,128,.28)}"
+    ".l{flex:0 0 32%;opacity:.62;font-size:13px;padding-top:1px}"
+    ".v{flex:1;min-width:0;overflow-wrap:anywhere}"
+    ".f{opacity:.5;font-size:12px;padding-top:8px;border-top:1px solid rgba(128,128,128,.28)}"
+)
+
+def build_report_card(title, items, footer=None):
+    """Static HTML card for sendWidget (Bot API 10.4). No scripts, no outside requests."""
+    rows = split_report_items(items)
+    parts = [f"<style>{CARD_CSS}</style><h1>{report_icon(title)} {html.escape(title)}</h1>"]
+    for label, value in rows:
+        if label:
+            parts.append(f'<div class="r"><div class="l">{html.escape(label)}</div><div class="v">{html.escape(value)}</div></div>')
+        else:
+            parts.append(f'<div class="r"><div class="v">{html.escape(value)}</div></div>')
+    if footer:
+        parts.append(f'<div class="f">{html.escape(footer)}</div>')
+    chars = sum(len(v) for _, v in rows)
+    height = 64 + 42 * len(rows) + 20 * (chars // 28) + (30 if footer else 0)
+    return "".join(parts), max(80, min(600, height))
+
+def send_widget(token, chat_id, widget_html, height, caption, session_data=None):
+    """Returns the message id, or None when the widget is refused (caller falls back to text)."""
+    url = f"https://api.telegram.org/bot{token}/sendWidget"
+    payload = {'chat_id': chat_id, 'html': widget_html, 'height': height,
+               'caption': caption[:1024], 'parse_mode': 'HTML'}
+    req = urllib.request.Request(url, data=json.dumps(payload).encode(),
+                                 headers={'Content-Type': 'application/json'})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode())
+    except urllib.error.HTTPError as e:
+        try:
+            desc = json.loads(e.read().decode()).get('description', '')
+        except Exception:
+            desc = ''
+        sys.stderr.write(f"Telegram sendWidget refused ({e.code}): {desc}\n")
+        return None
+    except Exception as e:
+        sys.stderr.write(f"Telegram sendWidget error: {type(e).__name__}\n")
+        return None
+    if data.get('ok'):
+        msg_id = data.get('result', {}).get('message_id')
+        if msg_id and session_data:
+            save_message_mapping(msg_id, session_data)
+        return msg_id
+    return None
+
 def main():
     parser = argparse.ArgumentParser(description="Outbound sender for tg-bridge")
     parser.add_argument('--agent', default=None, help="Agent name override")
@@ -313,6 +401,10 @@ def main():
     parser.add_argument('--no-header', action='store_true', help="Do not include agent/conversation header")
     parser.add_argument('--no-record', action='store_true',
                         help="Do not write active session or message map (used for listener acks)")
+    parser.add_argument('--report', action='store_true',
+                        help="First argument is the title, the rest are Label=value rows or plain lines")
+    parser.add_argument('--card', action='store_true',
+                        help="With --report: send as an HTML widget card, falling back to text")
     parser.add_argument('content', nargs='*', help="Message text or image file path")
 
     args = parser.parse_args()
@@ -326,6 +418,21 @@ def main():
     conv_title = session_data.get('title', 'Session')
 
     token, chat_id = load_credentials()
+
+    if args.report:
+        if not args.content:
+            sys.stderr.write("Usage: tg-bridge report [--card] <title> [Label=value | line]...\n")
+            sys.exit(1)
+        title, items = args.content[0], args.content[1:]
+        footer = None if args.no_header else f"{agent_name} \u00b7 {conv_title}"
+        if args.card:
+            card, height = build_report_card(title, items, footer)
+            caption = f"{report_icon(title)} <b>{html.escape(title)}</b>"
+            if send_widget(token, chat_id, card, height, caption, session_data=session_data):
+                return
+        send_text_chunk(token, chat_id, build_report_text(title, items, footer),
+                        parse_mode="HTML", session_data=session_data)
+        return
 
     if args.content:
         first_arg = args.content[0]

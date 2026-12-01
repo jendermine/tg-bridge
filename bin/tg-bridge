@@ -57,20 +57,11 @@ case "$1" in
     report)
         shift
         if [ -z "$1" ]; then
-            echo "Usage: tg-bridge report <title> [Label=value | line]..."
+            echo "Usage: tg-bridge report [--card] <title> [Label=value | line]..."
             exit 1
         fi
-        # Bold title, blank line, then one "Label: value" (or plain) line per argument
-        MSG="**$1**"$'\n'
-        shift
-        for ITEM in "$@"; do
-            if [[ "$ITEM" == *=* ]]; then
-                MSG+=$'\n'"${ITEM%%=*}: ${ITEM#*=}"
-            else
-                MSG+=$'\n'"$ITEM"
-            fi
-        done
-        python3 "$SENDER" "$MSG"
+        # Layout lives in sender.py: icon and bold title, bold label over its value, small footer
+        python3 "$SENDER" --report "$@"
         ;;
 
     inbox)
@@ -82,7 +73,7 @@ case "$1" in
         ;;
 
     *)
-        echo "Usage: tg-bridge {start|stop|restart|status|logs|send <message/path>|report <title> [Label=value]...|inbox [--wait [SECONDS]] [--peek]}"
+        echo "Usage: tg-bridge {start|stop|restart|status|logs|send <message/path>|report [--card] <title> [Label=value]...|inbox [--wait [SECONDS]] [--peek]}"
         exit 1
         ;;
 esac
