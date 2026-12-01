@@ -268,11 +268,13 @@ def markdown_to_tg_html(text: str):
 
     return text, images
 
-def send_text_chunk(token, chat_id, text, parse_mode="HTML", session_data=None):
+def send_text_chunk(token, chat_id, text, parse_mode="HTML", session_data=None, reply_markup=None):
     url = f"https://api.telegram.org/bot{token}/sendMessage"
     payload = {'chat_id': chat_id, 'text': text}
     if parse_mode:
         payload['parse_mode'] = parse_mode
+    if reply_markup:
+        payload['reply_markup'] = json.dumps(reply_markup)
 
     data = urllib.parse.urlencode(payload).encode()
     req = urllib.request.Request(url, data=data)
@@ -367,6 +369,35 @@ def build_report_card(title, items, footer=None):
     height = 64 + 42 * len(rows) + 20 * (chars // 28) + (30 if footer else 0)
     return "".join(parts), max(80, min(600, height))
 
+REPORTS_PATH = os.path.join(BASE_DIR, 'reports.jsonl')
+STATUS_URL_PATH = os.path.join(BASE_DIR, 'status_url')
+
+def log_report(title, items):
+    """Keep the last 50 reports for the status page. Never fails a send."""
+    try:
+        lines = []
+        if os.path.exists(REPORTS_PATH):
+            with open(REPORTS_PATH, encoding='utf-8') as f:
+                lines = f.readlines()[-49:]
+        rows = [[label, value] for label, value in split_report_items(items)]
+        lines.append(json.dumps({'ts': int(time.time()), 'title': title, 'rows': rows}) + "\n")
+        os.makedirs(BASE_DIR, exist_ok=True)
+        with open(REPORTS_PATH, 'w', encoding='utf-8') as f:
+            f.writelines(lines)
+    except Exception as e:
+        sys.stderr.write(f"Warning: could not log report: {type(e).__name__}\n")
+
+def status_button():
+    """An 'Open status' button while the status page (statusapp.py) is running, else None."""
+    try:
+        with open(STATUS_URL_PATH) as f:
+            url = f.read().strip()
+    except OSError:
+        return None
+    if not url.startswith('https://'):
+        return None
+    return {'inline_keyboard': [[{'text': 'Open status', 'web_app': {'url': url}}]]}
+
 def send_widget(token, chat_id, widget_html, height, caption, session_data=None):
     """Returns the message id, or None when the widget is refused (caller falls back to text)."""
     url = f"https://api.telegram.org/bot{token}/sendWidget"
@@ -425,13 +456,14 @@ def main():
             sys.exit(1)
         title, items = args.content[0], args.content[1:]
         footer = None if args.no_header else f"{agent_name} \u00b7 {conv_title}"
+        log_report(title, items)
         if args.card:
             card, height = build_report_card(title, items, footer)
             caption = f"{report_icon(title)} <b>{html.escape(title)}</b>"
             if send_widget(token, chat_id, card, height, caption, session_data=session_data):
                 return
         send_text_chunk(token, chat_id, build_report_text(title, items, footer),
-                        parse_mode="HTML", session_data=session_data)
+                        parse_mode="HTML", session_data=session_data, reply_markup=status_button())
         return
 
     if args.content:

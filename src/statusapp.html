@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex">
+<title>Status</title>
+<script src="https://telegram.org/js/telegram-web-app.js?65"></script>
+<style>
+:root{
+  --bg:var(--tg-theme-secondary-bg-color,#f1f2f4);
+  --card:var(--tg-theme-section-bg-color,var(--tg-theme-bg-color,#fff));
+  --text:var(--tg-theme-text-color,#111);
+  --hint:var(--tg-theme-hint-color,#7a7f87);
+  --line:var(--tg-theme-section-separator-color,rgba(128,128,128,.22));
+  --accent:var(--tg-theme-button-color,#2f7de1);
+  --ok:#2e9e5b;--warn:#d98a00;--bad:#d64545;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.4 system-ui,-apple-system,Roboto,sans-serif;
+  padding:12px 12px calc(20px + env(safe-area-inset-bottom));-webkit-text-size-adjust:100%}
+h1{font-size:19px;margin:4px 4px 2px}
+.sub{color:var(--hint);font-size:12.5px;margin:0 4px 12px}
+.tiles{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-bottom:12px}
+.tile{background:var(--card);border-radius:12px;padding:10px 6px;text-align:center}
+.tile b{display:block;font-size:20px;font-variant-numeric:tabular-nums}
+.tile span{font-size:11.5px;color:var(--hint)}
+.bar{height:6px;border-radius:3px;background:var(--line);overflow:hidden;margin:0 4px 14px;display:flex}
+.bar i{display:block;height:100%}
+.card{background:var(--card);border-radius:12px;margin-bottom:12px;overflow:hidden}
+.card h2{font-size:12.5px;font-weight:600;text-transform:uppercase;letter-spacing:.03em;color:var(--hint);
+  margin:0;padding:10px 14px 6px;display:flex;justify-content:space-between;gap:8px}
+.card h2 em{font-style:normal;font-weight:500;text-transform:none;letter-spacing:0;white-space:nowrap}
+.row{display:flex;gap:10px;padding:9px 14px;border-top:1px solid var(--line);align-items:flex-start}
+.row:first-of-type{border-top:0}
+.dot{flex:0 0 18px;height:18px;margin-top:1px;border-radius:50%;display:grid;place-items:center;
+  font-size:11px;font-weight:700;color:#fff}
+.todo .dot{background:transparent;border:1.5px solid var(--hint)}
+.doing .dot{background:var(--accent)}
+.done .dot{background:var(--ok)}
+.ask .dot{background:var(--warn)}
+.blocked .dot{background:var(--bad)}
+.done .t{color:var(--hint)}
+.t{flex:1;min-width:0;overflow-wrap:anywhere}
+.rep b{display:block}
+.rep small,.log small{color:var(--hint);font-size:12.5px;display:block}
+.kv{font-size:13.5px;margin-top:2px}
+.kv span{color:var(--hint)}
+.msg{text-align:center;color:var(--hint);padding:48px 16px}
+.need h2{color:var(--warn)}
+</style>
+</head>
+<body>
+<div id="app"><div class="msg">Loading…</div></div>
+<script>
+(function () {
+  var tg = window.Telegram && window.Telegram.WebApp;
+  var app = document.getElementById('app');
+  var MARK = {todo: '', doing: '…', done: '✓', ask: '?', blocked: '!'};
+
+  function el(tag, cls, text) {
+    var n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text != null) n.textContent = text;
+    return n;
+  }
+  function ago(ts, now) {
+    var s = Math.max(0, now - ts);
+    if (s < 90) return 'just now';
+    if (s < 5400) return Math.round(s / 60) + ' min ago';
+    if (s < 129600) return Math.round(s / 3600) + ' h ago';
+    return Math.round(s / 86400) + ' d ago';
+  }
+  function clean(text) { return text.replace(/[`*]/g, ''); }
+  function itemRow(item) {
+    var r = el('div', 'row ' + item.state);
+    r.appendChild(el('div', 'dot', MARK[item.state]));
+    r.appendChild(el('div', 't', clean(item.text)));
+    return r;
+  }
+  function message(text) {
+    app.textContent = '';
+    app.appendChild(el('div', 'msg', text));
+  }
+
+  function render(d) {
+    app.textContent = '';
+    var c = d.checklist;
+    if (!c) { message(d.error || 'No checklist file is configured.'); }
+    else {
+      var count = {todo: 0, doing: 0, done: 0, ask: 0, blocked: 0}, need = [];
+      c.sections.forEach(function (s) {
+        s.items.forEach(function (i) {
+          count[i.state]++;
+          if (i.state === 'ask' || i.state === 'blocked') need.push(i);
+        });
+      });
+      var total = count.todo + count.doing + count.done + count.ask + count.blocked;
+      app.appendChild(el('h1', '', clean(c.title)));
+      app.appendChild(el('p', 'sub', 'Checklist changed ' + ago(c.updated, d.now)));
+
+      var tiles = el('div', 'tiles');
+      [['done', 'Done'], ['doing', 'In progress'], ['todo', 'Not started'], ['ask', 'Need you']].forEach(function (p) {
+        var t = el('div', 'tile');
+        t.appendChild(el('b', '', String(p[0] === 'ask' ? count.ask + count.blocked : count[p[0]])));
+        t.appendChild(el('span', '', p[1]));
+        tiles.appendChild(t);
+      });
+      app.appendChild(tiles);
+
+      var bar = el('div', 'bar');
+      [['done', 'var(--ok)'], ['doing', 'var(--accent)'], ['ask', 'var(--warn)'], ['blocked', 'var(--bad)']].forEach(function (p) {
+        if (!total || !count[p[0]]) return;
+        var seg = el('i');
+        seg.style.width = (100 * count[p[0]] / total) + '%';
+        seg.style.background = p[1];
+        bar.appendChild(seg);
+      });
+      app.appendChild(bar);
+
+      if (need.length) {
+        var nc = el('div', 'card need');
+        nc.appendChild(el('h2', '', 'Needs you'));
+        need.forEach(function (i) { nc.appendChild(itemRow(i)); });
+        app.appendChild(nc);
+      }
+      c.sections.forEach(function (s) {
+        if (!s.items.length) return;
+        var card = el('div', 'card'), h = el('h2', '', clean(s.title));
+        var done = s.items.filter(function (i) { return i.state === 'done'; }).length;
+        h.appendChild(el('em', '', done + ' of ' + s.items.length));
+        card.appendChild(h);
+        s.items.forEach(function (i) { card.appendChild(itemRow(i)); });
+        app.appendChild(card);
+      });
+    }
+
+    if (d.reports && d.reports.length) {
+      var rc = el('div', 'card');
+      rc.appendChild(el('h2', '', 'Latest reports'));
+      d.reports.forEach(function (r) {
+        var row = el('div', 'row rep'), t = el('div', 't');
+        t.appendChild(el('b', '', r.title));
+        (r.rows || []).forEach(function (kv) {
+          var line = el('div', 'kv');
+          if (kv[0]) line.appendChild(el('span', '', kv[0] + ': '));
+          line.appendChild(document.createTextNode(kv[1]));
+          t.appendChild(line);
+        });
+        t.appendChild(el('small', '', ago(r.ts, d.now)));
+        row.appendChild(t);
+        rc.appendChild(row);
+      });
+      app.appendChild(rc);
+    }
+    if (c && c.log.length) {
+      var lc = el('div', 'card');
+      lc.appendChild(el('h2', '', 'Log'));
+      c.log.forEach(function (l) {
+        var row = el('div', 'row log');
+        row.appendChild(el('div', 't', clean(l)));
+        lc.appendChild(row);
+      });
+      app.appendChild(lc);
+    }
+  }
+
+  function load() {
+    if (!tg || !tg.initData) { message('Open this page from the bot in Telegram.'); return; }
+    fetch('/api/status', {headers: {'X-Tg-Init-Data': tg.initData}, cache: 'no-store'})
+      .then(function (r) {
+        if (r.status === 401) { message('This page is only for the bot’s owner. Close it and open it again from the bot.'); return null; }
+        if (!r.ok) throw new Error('bad status');
+        return r.json();
+      })
+      .then(function (d) { if (d) render(d); })
+      .catch(function () { if (!app.querySelector('.card')) message('Could not load. Is the laptop on?'); });
+  }
+
+  if (tg) { tg.ready(); tg.expand(); }
+  load();
+  setInterval(function () { if (!document.hidden) load(); }, 30000);
+  document.addEventListener('visibilitychange', function () { if (!document.hidden) load(); });
+})();
+</script>
+</body>
+</html>

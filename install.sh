@@ -24,11 +24,14 @@ ln -sf "$SCRIPT_DIR/src/sender.py" "$SHARE_DIR/sender.py"
 ln -sf "$SCRIPT_DIR/src/inbox.py" "$SHARE_DIR/inbox.py"
 ln -sf "$SCRIPT_DIR/src/hotline.py" "$SHARE_DIR/hotline.py"
 ln -sf "$SCRIPT_DIR/src/halt-hook.sh" "$SHARE_DIR/halt-hook.sh"
+ln -sf "$SCRIPT_DIR/src/statusapp.py" "$SHARE_DIR/statusapp.py"
+ln -sf "$SCRIPT_DIR/src/statusapp.html" "$SHARE_DIR/statusapp.html"
 chmod +x "$SHARE_DIR/listener.py" "$SHARE_DIR/sender.py" "$SHARE_DIR/inbox.py"
 
 # 4. Deploy systemd unit
 echo "==> Installing systemd user unit to $SYSTEMD_DIR/tg-bridge.service"
 cp "$SCRIPT_DIR/systemd/tg-bridge.service" "$SYSTEMD_DIR/tg-bridge.service"
+cp "$SCRIPT_DIR/systemd/tg-bridge-status.service" "$SYSTEMD_DIR/tg-bridge-status.service"
 
 # 5. Reload systemd daemon
 systemctl --user daemon-reload
